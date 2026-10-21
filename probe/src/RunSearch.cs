@@ -60,6 +60,22 @@ public static class RunSearch
         /// deck, relics and hp as they are now) instead of playing the floors in between.</summary>
         public bool Teleport;
         public int ExpectN = -1;
+        /// <summary>The horizon in act bosses: 1 = the next act boss (played BossPlays times);
+        /// 2 = fight that boss ONCE, play the next act and stop at ITS boss; and so on (the
+        /// final act's boss always ends it). Teleport applies only before the first boss.</summary>
+        public int Acts = 1;
+        /// <summary>Re-roll every run and player RNG from (World, floor) on entering each room
+        /// after the world starts, so the options of one decision meet the same randomness on
+        /// the same floor (same fights' shuffles and enemy rolls, same rewards and stock) even
+        /// after their runs diverge: a paired comparison over the whole walk, not just its start.</summary>
+        public bool Reseed;
+        /// <summary>Report the run state (encoded like a travel decision with no options: the
+        /// whole player state and the map ahead) at every map step after the world starts:
+        /// training data for a learned value of a run state (Path).</summary>
+        public bool RecordPath;
+        /// <summary>Stop after this many map steps once the world starts (0: at the horizon
+        /// boss). The leaf is then a learned value of the last recorded state.</summary>
+        public int Floors;
     }
 
     public static Spec Job;
@@ -72,6 +88,23 @@ public static class RunSearch
     public static List<double> BossDmg = new();
     public static string Boss = "";
     public static int HpAtBoss, DeckAtBoss;
+    /// <summary>Act bosses beaten on the way to the horizon boss (Spec.Acts &gt; 1).</summary>
+    public static int BossesPassed;
+    /// <summary>Per boss playout: the run state right after it (PlayerObs; null if lost), for a
+    /// value estimate at the leaf.</summary>
+    public static List<Dictionary<string, object>> LeafObs = new();
+    /// <summary>Spec.RecordPath: one entry per map step {act, floor, enc}.</summary>
+    public static List<Dictionary<string, object>> Path = new();
+    /// <summary>Map steps taken since the world started (Spec.Floors).</summary>
+    public static int Steps;
+    public static bool FloorsDone;
+    /// <summary>The run state on entering the horizon boss (prices a lost playout's damage).</summary>
+    public static Dictionary<string, object> EntryObs;
+    /// <summary>A death before the horizon: the run state on entering the fatal fight and the
+    /// share of its enemies' hp removed (prices the lost rollout like a lost boss playout, so
+    /// options whose rollouts all die are still told apart by how well placed they died).</summary>
+    public static Dictionary<string, object> DeathObs;
+    public static double DeathDmg = -1;
 
     public static void Reset(Spec job)
     {
@@ -83,6 +116,15 @@ public static class RunSearch
         BossTurns = new List<int>();
         BossDmg = new List<double>();
         Boss = "";
+        BossesPassed = 0;
+        LeafObs = new List<Dictionary<string, object>>();
+        Path = new List<Dictionary<string, object>>();
+        Steps = 0;
+        FloorsDone = false;
+        EntryObs = null;
+        DeathObs = null;
+        DeathDmg = -1;
+        HpAtBoss = DeckAtBoss = 0;
     }
 
     private static ulong Mix(int world, int salt) =>
@@ -94,16 +136,7 @@ public static class RunSearch
         WorldStarted = true;
         if (rs == null) return;
         var w = Job.World;
-        var i = 0;
-        foreach (var t in Enum.GetValues<RunRngType>())
-            rs.Rng.MockRng(t, Mix(w, 100 + i++));
-        foreach (var p in rs.Players)
-        {
-            var rngs = Traverse.Create(p.PlayerRng).Field("_rngs").GetValue<Dictionary<PlayerRngType, Rng>>();
-            if (rngs == null) continue;
-            foreach (var t in rngs.Keys.ToList())
-                rngs[t] = new Rng(Mix(w, 200 + (int)t));
-        }
+        SeedRngs(rs, w, 0);
         var shuffle = new Random(unchecked((int)Mix(w, 300)));
         foreach (var act in rs.Acts)
         {
@@ -114,6 +147,31 @@ public static class RunSearch
             ShuffleTail(rooms.events, rooms.eventsVisited, shuffle);
         }
     }
+
+    /// <summary>Every run and player RNG from (world, salt); salt 0 is the world start.</summary>
+    private static void SeedRngs(RunState rs, int w, int salt)
+    {
+        var i = 0;
+        foreach (var t in Enum.GetValues<RunRngType>())
+            rs.Rng.MockRng(t, Mix(w, 100 + i++ + salt));
+        foreach (var p in rs.Players)
+        {
+            var rngs = Traverse.Create(p.PlayerRng).Field("_rngs").GetValue<Dictionary<PlayerRngType, Rng>>();
+            if (rngs == null) continue;
+            foreach (var t in rngs.Keys.ToList())
+                rngs[t] = new Rng(Mix(w, 200 + (int)t + salt));
+        }
+    }
+
+    /// <summary>Spec.Reseed: the RNGs for the room about to be entered on this floor.</summary>
+    public static void ReseedRoom(RunState rs, int floor)
+    {
+        if (rs == null || !Active || !WorldStarted || !Job.Reseed) return;
+        RoomReseeds++;
+        SeedRngs(rs, Job.World, 10007 * (floor + 1));
+    }
+
+    public static long RoomReseeds;
 
     /// <summary>Shuffles the entries not yet reached (the queues are read at visited % count).</summary>
     private static void ShuffleTail<T>(List<T> list, int visited, Random rng)
@@ -129,7 +187,17 @@ public static class RunSearch
 
     /// <summary>The rollout's horizon: this boss fight, played Job.BossPlays times.</summary>
     public static bool IsHorizon(CombatRoom cr) =>
+        IsRolloutBoss(cr) && (BossesPassed + 1 >= Math.Max(1, Job.Acts) || IsFinalAct());
+
+    /// <summary>An act boss fight inside a rollout (the horizon or one on the way).</summary>
+    public static bool IsRolloutBoss(CombatRoom cr) =>
         Active && WorldStarted && cr.RoomType == RoomType.Boss;
+
+    private static bool IsFinalAct()
+    {
+        var rs = RunManager.Instance.DebugOnlyGetState();
+        return rs == null || rs.CurrentActIndex >= rs.Acts.Count - 1;
+    }
 
     /// <summary>The fraction of the enemies' total hp removed (1 = all dead).</summary>
     public static double DamageFraction(CombatState st)
@@ -152,5 +220,9 @@ public static class RunSearch
         ["boss_dmg"] = BossDmg.Select(x => Math.Round(x, 4)).ToArray(),
         ["hp_at_boss"] = HpAtBoss, ["deck"] = DeckAtBoss, ["max_hp"] = h.Player.Creature.MaxHp,
         ["act"] = h.ActIndex, ["replay_error"] = ReplayError, ["world_started"] = WorldStarted,
+        ["bosses_passed"] = BossesPassed, ["acts_horizon"] = Job?.Acts ?? 1,
+        ["final_act"] = IsFinalAct(), ["reseeded"] = Job?.Reseed ?? false,
+        ["path"] = Path.ToArray(), ["steps"] = Steps, ["floors_done"] = FloorsDone, ["leaf_obs"] = LeafObs.ToArray(), ["entry_obs"] = EntryObs,
+        ["death_obs"] = DeathObs, ["death_dmg"] = Math.Round(DeathDmg, 4),
     };
 }

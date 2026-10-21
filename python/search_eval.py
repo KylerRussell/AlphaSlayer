@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -32,7 +33,8 @@ from alphaslayer.runenv import RunPool
 from alphaslayer.unified import features as FT
 from alphaslayer.unified import search as SR
 from alphaslayer.unified.runsearch import RunSearcher
-from alphaslayer.unified.collector import load_net, make_policy
+from alphaslayer.unified.critic import RunCritic
+from alphaslayer.unified.collector import load_net, make_greedy_actions, make_policy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHARS = ["IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT"]   # = train_unified.CHARS
@@ -49,7 +51,7 @@ def main():
     ap.add_argument("--k", type=int, default=4, help="turn: max candidates (by the policy's prior)")
     ap.add_argument("--mass", type=float, default=0.95, help="turn: stop adding candidates at this prior mass")
     ap.add_argument("--samples", type=int, default=2, help="turn: sampled worlds per candidate")
-    ap.add_argument("--run-search", default="", help="run decisions to search, e.g. card_reward,shop,travel")
+    ap.add_argument("--run-search", default="", help="run decisions to search, e.g. card_reward,shop,travel,event")
     ap.add_argument("--run-k", type=int, default=3, help="run search: options valued (the policy's top k)")
     ap.add_argument("--worlds", type=int, default=4, help="run search, routes: sampled worlds per option")
     ap.add_argument("--boss-plays", type=int, default=2, help="run search, routes: boss playouts per world")
@@ -64,7 +66,57 @@ def main():
     ap.add_argument("--verify-drop-last", action="store_true",
                     help="negative control for --verify: replay one logged answer short; must mismatch")
     ap.add_argument("--run-dump", default=None, help="run search: jsonl, one line per searched decision")
+    ap.add_argument("--run-acts", default="1",
+                    help="run search horizon in act bosses (1 = the next act boss; 2 = through the "
+                         "next act to its boss; the final boss always ends it); comma list = per "
+                         "act of the decision, e.g. 1,2")
+    ap.add_argument("--run-compare-acts", type=int, default=0,
+                    help="horizon test: also value every option at this horizon (dumped only)")
+    ap.add_argument("--run-rounds", type=int, default=1,
+                    help="sequential playouts: up to this many rounds per decision, stopping when "
+                         "the leader beats every option by z or cannot at the full budget")
+    ap.add_argument("--run-final-margin", type=float, default=0.0,
+                    help="run search: a final-boss win is worth 1 - m + m x hp fraction left")
+    ap.add_argument("--run-final-plays", type=int, default=0,
+                    help="run search: boss playouts per round for final-act deck decisions (0 = deck plays)")
+    ap.add_argument("--run-min-act", type=int, default=0, help="run search: only search decisions from this act index on")
+    ap.add_argument("--run-alt-leaf", default="",
+                    help='run search dump: also value every rollout with these leaf settings, e.g. {"final_margin": 0}')
+    ap.add_argument("--run-value-model", default="",
+                    help="run search: a learned run-state value (train_value.py) valuing where walks stop (--run-floors)")
+    ap.add_argument("--run-compare-floors", action="store_true",
+                    help="run search dump: also value every floor-horizon arm by a full walk to the boss")
+    ap.add_argument("--run-floors", type=int, default=0,
+                    help="run search with --run-value-model: walked rollouts stop after this many map steps")
+    ap.add_argument("--run-path-out", default="",
+                    help="run search: append every walked rollout\'s map-step states and outcome here (value training data)")
+    ap.add_argument("--run-reseed", action="store_true",
+                    help="run search: walked rollouts re-roll randomness from (world, floor) at every room")
+    ap.add_argument("--run-compare-reseed", action="store_true",
+                    help="run search dump: also play every walked arm with reseeding flipped")
+    ap.add_argument("--run-teleport-deck", action="store_true",
+                    help="run search: value deck changes by teleporting the deck straight to the act boss "
+                         "(one boss fight) instead of walking there (the default)")
+    ap.add_argument("--run-compare-walk", action="store_true",
+                    help="run search dump: also value every deck decision the other way (teleport vs walk)")
+    ap.add_argument("--run-death-leaf", action="store_true",
+                    help="run search: a death before the horizon is worth w_dmg x fatal-fight damage x P(win) at its entry (needs the critic)")
+    ap.add_argument("--run-min-units", type=int, default=0,
+                    help="run search: no option is called better on fewer paired units (worlds/playouts)")
+    ap.add_argument("--run-futility", type=float, default=1.0,
+                    help="run search: before --run-min-units, stop only if t*sqrt(budget/used) < z*this")
+    ap.add_argument("--run-deck-worlds", type=int, default=4,
+                    help="deck changes with --run-acts > 1: worlds per round")
+    ap.add_argument("--run-critic", default=None,
+                    help="value leaf: a RunCritic state (e.g. unified_m4_m10.pt.critic.pt)")
     ap.add_argument("--deadline", type=float, default=7200)
+    ap.add_argument("--rollout-ckpt", default="", help="run search rollouts play this (small, distilled) net")
+    ap.add_argument("--compare-rollout-ckpt", default="", help="rollout-policy test (needs --rs-threads, --run-dump): a second arm plays every option in the same worlds with this net")
+    ap.add_argument("--rs-threads", type=int, default=0, help="answer run-search rollout decisions on this many worker threads")
+    ap.add_argument("--trainer-cpus", default="", help="pin the server here and the games elsewhere (as train_unified)")
+    ap.add_argument("--graph-compile", default="",
+                    help="torch.compile mode for the captured inference graphs ('' = eager kernels; "
+                         "'default' halves a pass, 'max-autotune-no-cudagraphs' more, slower to compile)")
     ap.add_argument("--batch-timeout", type=float, default=0.001,
                     help="server: seconds to wait for more requests before a network pass")
     ap.add_argument("--timer-suspend", action="store_true",
@@ -81,6 +133,7 @@ def main():
     ap.add_argument("--slots", type=int, default=8)
     ap.add_argument("--envs", type=int, default=24)
     ap.add_argument("--runs-per-env", type=int, default=4)
+    ap.add_argument("--seed-prefix", default="EV", help="run seeds are <prefix>_<iter>_<i>...: a different prefix, different seeds")
     ap.add_argument("--eval-iters", type=int, default=5)
     ap.add_argument("--loud", action="store_true", help="game stdout/stderr to this process (native crashes)")
     ap.add_argument("--only-runs", default="", help="comma-separated run ids to play (repro one seed)")
@@ -113,7 +166,7 @@ def main():
     graphs = None
     if a.graphs:
         from alphaslayer.unified.graphrun import GraphRunner
-        graphs = GraphRunner(net, dev)
+        graphs = GraphRunner(net, dev, compile_mode=a.graph_compile or None)
     greedy = make_policy(net, vocab, dev, True, "1", lambda *x: None, greedy=not a.sample, graphs=graphs)
     picks = collections.Counter()
     dump = open(a.dump, "w") if a.dump else None
@@ -176,12 +229,47 @@ def main():
                           frame_suspend=not a.timer_suspend)
     extra += a.probe_arg
     rsr = None
+    critic = None
+    if a.run_critic:
+        critic = RunCritic()
+        critic.__dict__.update(torch.load(a.run_critic, weights_only=False))
     if a.run_search:
+        # rollouts may play a small distilled net (distill_rollout.py); live play keeps net
+        rnet = load_net(a.rollout_ckpt, dev) if a.rollout_ckpt else net
+        rgraphs = graphs
+        if a.rollout_ckpt and a.graphs:
+            from alphaslayer.unified.graphrun import GraphRunner
+            rgraphs = GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
         rsr = RunSearcher(net, vocab, dev,
-                          lambda k_, o_, l_: greedy(k_, o_, l_, [0] * len(o_)),
+                          make_greedy_actions(rnet, vocab, dev, True, "1", rgraphs),
                           kinds=a.run_search.split(","), k=a.run_k, worlds=a.worlds,
                           boss_plays=a.boss_plays, deck_plays=a.deck_plays, max_live=a.max_live, w_hp=a.w_hp, w_act=a.w_act,
-                          w_dmg=a.w_dmg, z=a.z, verify=a.verify, dump=a.run_dump, drop_last=a.verify_drop_last)
+                          w_dmg=a.w_dmg, z=a.z, verify=a.verify, dump=a.run_dump, drop_last=a.verify_drop_last,
+                          acts=[int(x) for x in a.run_acts.split(',')], compare_acts=a.run_compare_acts or None, rounds=a.run_rounds,
+                          deck_worlds=a.run_deck_worlds, min_units=a.run_min_units, futility=a.run_futility, death_leaf=a.run_death_leaf, final_margin=a.run_final_margin,
+                          final_plays=a.run_final_plays or None, min_act=a.run_min_act,
+                          alt_leaf=json.loads(a.run_alt_leaf) if a.run_alt_leaf else None,
+                          walk_deck=not a.run_teleport_deck, reseed=a.run_reseed, compare_reseed=a.run_compare_reseed, path_out=a.run_path_out or None,
+                          value_net=load_net(a.run_value_model, dev) if a.run_value_model else None,
+                          floors=a.run_floors, compare_floors=a.run_compare_floors, compare_walk=a.run_compare_walk, critic=critic)
+        if a.rs_threads > 0:
+            # rollout decisions answered on worker threads, each with its own graphs and stream
+            from alphaslayer.unified.graphrun import GraphRunner
+            # the interpreter lock passes between the server loop and the rollout threads at most
+            # every switch interval (default 5 ms, a rollout pass is ~2 ms): shorten it
+            sys.setswitchinterval(float(os.environ.get("ALPHASLAYER_SWITCH_INTERVAL", sys.getswitchinterval())))
+            rsr.policy_workers = [make_greedy_actions(rnet, vocab, dev, True, "1",
+                                                      GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
+                                                      if a.graphs else None)
+                                  for _ in range(a.rs_threads)]
+            if a.compare_rollout_ckpt:
+                # rollout-policy test: arm 1 plays the same options/worlds with this net
+                cnet = load_net(a.compare_rollout_ckpt, dev)
+                rsr.compare_policy = True
+                rsr.policy_workers = [[f, make_greedy_actions(cnet, vocab, dev, True, "1",
+                                                              GraphRunner(cnet, dev, compile_mode=a.graph_compile or None)
+                                                              if a.graphs else None)]
+                                      for f in rsr.policy_workers]
         extra += [x for x in rsr.probe_args() if x not in extra]
     for d in glob.glob(a.out + "*"):
         if os.path.isdir(d):
@@ -189,10 +277,15 @@ def main():
                 os.remove(f)
     per_run, res_all = [], []
     t0 = time.time()
-    with RunPool(n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=3,
+    game_cpus = None
+    if a.trainer_cpus:                 # as train_unified: the server on its own cores, games elsewhere
+        mine = {int(c) for c in a.trainer_cpus.split(",")}
+        os.sched_setaffinity(0, mine)
+        game_cpus = sorted(set(range(os.cpu_count())) - mine)
+    with RunPool(n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=3, cpus=game_cpus,
                  extra_args=extra, recycle_runs=25, batch_timeout=a.batch_timeout, quiet=not a.loud) as pool:
         for e in range(1, a.eval_iters + 1):
-            jobs = [{"run": e * 100000 + r * 1000 + i, "seed": f"EV_{e}_{i}{e * 1000 + r}",
+            jobs = [{"run": e * 100000 + r * 1000 + i, "seed": f"{a.seed_prefix}_{e}_{i}{e * 1000 + r}",
                      "character": CHARS[i % len(CHARS)]}
                     for r in range(a.runs_per_env) for i in range(a.envs)]
             if a.job:
@@ -210,32 +303,67 @@ def main():
             per_run += [{"seed": by_run[r.run]["seed"], "character": by_run[r.run]["character"],
                          "won": bool(r.won), "act": int(r.act), "floors": int(r.floors)}
                         for r in rr if r.run in by_run]
-            n = len(res_all)
+            n = max(1, len(res_all))
             rs_line = ""
             if rsr is not None:
                 st = pool.rs_stats
                 rs_line = (f" | run search: {st['searched']} decisions, {st['rollouts']} rollouts "
                            f"({st['rollouts_failed']} failed), {st['search_s'] / max(1, st['searched']):.0f}s "
-                           f"each, changed {rsr.picks['changed']}/{rsr.picks['searched']}"
-                           + (f", verify {rsr.verified}" if a.verify else ""))
+                           f"each, changed {rsr.picks['changed']}/{rsr.picks['searched']}, rollout decisions "
+                           f"{st['rollout_decisions']}, extra rounds {st['extra_rounds']}; rollout policy "
+                           f"{st['rollout_policy_s']:.0f}s in {st['rollout_policy_calls']} calls "
+                           f"({1000 * st['rollout_policy_s'] / max(1, st['rollout_policy_calls']):.1f} ms, "
+                           f"{(st['rollout_decisions'] - pool.prof['fused_roll_n']) / max(1, st['rollout_policy_calls']):.1f} decisions each)"
+                           + (f", verify {rsr.verified}" if a.verify else "")
+                           + (f"; leaf {dict(rsr.leaf_stats)}" if rsr.leaf_stats else ""))
+                ap = collections.Counter()
+                for f in [rsr.policy] + list(getattr(rsr, "policy_workers", None) or []):
+                    for g in (f if isinstance(f, list) else [f]):
+                        ap.update(g.prof)
+                if ap["calls"]:
+                    rs_line += (f"; rollout act: encode {1000 * ap['encode_s'] / ap['calls']:.2f} ms, "
+                                f"net {1000 * ap['net_s'] / ap['calls']:.2f} ms per call (thread cpu "
+                                f"{1000 * ap['cpu_s'] / ap['calls']:.2f} ms, gpu {1000 * ap['gpu_s'] / ap['calls']:.2f} ms)"
+                                + (f", graphs {graphs.stats}" if graphs is not None else ""))
             print(f"batch {e}: {len(rr)} runs, lost {len(pool.lost)}, leaf evals {pool.leaf_evals}; "
                   f"cumulative win {sum(r.won for r in res_all) / n:.3f} "
                   f"a1 {sum(r.act >= 1 or r.won for r in res_all) / n:.3f} "
                   f"a2 {sum(r.act >= 2 or r.won for r in res_all) / n:.3f} | {time.time() - t0:.0f}s"
                   + rs_line, flush=True)
+            for lab, tms in (("game timing", pool.timings), ("rollout game timing", pool.roll_timings)):
+                if not tms:
+                    continue
+                tm = {k: sum(t[k] for t in tms) for k in ("wall_s", "wait_s", "cpu_s", "decisions", "frames")}
+                print(f"  {lab} ({len(tms)} runs): wall {tm['wall_s']:.0f}s, waiting on the server "
+                      f"{tm['wait_s']:.0f}s ({100 * tm['wait_s'] / max(1e-9, tm['wall_s']):.0f}%), process cpu {tm['cpu_s']:.0f}s, "
+                      f"{tm['decisions']} decisions ({1000 * tm['wait_s'] / max(1, tm['decisions']):.1f} ms wait, "
+                      f"{1000 * (tm['wall_s'] - tm['wait_s']) / max(1, tm['decisions']):.1f} ms other per decision), "
+                      f"{tm['frames'] / max(1, tm['decisions']):.1f} frames/decision, "
+                      f"{tm['frames'] / max(1e-9, tm['wall_s'] - tm['wait_s']):.0f} frames/s outside waits", flush=True)
+                mem = [t for t in tms[-200:] if "rss_mb" in t]
+                if mem:
+                    print(f"  {lab} memory (last {len(mem)} runs): rss {np.mean([t['rss_mb'] for t in mem]):.0f} MB "
+                          f"(max {max(t['rss_mb'] for t in mem)}), gc heap {np.mean([t['gc_heap_mb'] for t in mem]):.0f} MB, "
+                          f"gc committed {np.mean([t['gc_committed_mb'] for t in mem]):.0f} MB", flush=True)
             pf = pool.prof
             print("  server loop: " + ", ".join(f"{k} {pf[k + '_s']:.0f}s ({pf[k + '_batches'] or pf['batches']} passes)"
                                                 for k in ("select", "read", "eval_prior", "roll", "live"))
                   + f" | msgs: rolls {pf['roll_n']} ({pf['fused_roll_n']} in the live pass), priors {pf['prior_n']}, "
                     f"leaves {pf['eval_n']}, live {pf['live_n']}; {pf['batches']} server steps"
                   + (f"; graphs {graphs.stats}" if graphs is not None else ""), flush=True)
+    from alphaslayer.unified import features as FT_
+    if FT_.VERIFY_ENC:
+        vs = FT_.VERIFY_STATS
+        print(f"probe encoding check: {vs['checked']} decisions, {vs['mismatched']} differ from encode_one", flush=True)
+        for ex in vs["examples"][:5]:
+            print("  ", json.dumps(ex)[:1500], flush=True)
     if rsr is not None and rsr.mismatches:
         print("verify mismatches (first 3):", json.dumps(rsr.mismatches[:3])[:3000], flush=True)
     stats = collections.Counter()
     for f in glob.glob(a.out + "*/search_*.json"):
         for k, v in json.load(open(f)).items():
             stats[k] += v
-    n = len(res_all)
+    n = max(1, len(res_all))
     print(f"{a.ckpt} rooms={a.rooms or 'none'} run_search={a.run_search or 'none'}: runs={n} "
           f"win={sum(r.won for r in res_all) / n:.3f} "
           f"a1={sum(r.act >= 1 or r.won for r in res_all) / n:.3f} "

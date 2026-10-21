@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,11 +44,12 @@ from alphaslayer.unified import features as FT
 from alphaslayer.unified import curriculum as CU
 from alphaslayer.unified import ppo as P
 from alphaslayer.unified import search as SR
-from alphaslayer.unified.collector import make_policy, replay
+from alphaslayer.unified.collector import make_greedy_actions, make_policy, replay
+from alphaslayer.unified.runsearch import RunSearcher
 from alphaslayer.unified.critic import RunCritic, fight_run_state
 from alphaslayer.unified.net import UnifiedNet, choose_loops, param_count, to_torch
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.environ.get("ALPHASLAYER_HERE") or os.path.dirname(os.path.abspath(__file__))   # a dev copy elsewhere: the python/ dir
 CHARS = ["IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT"]
 
 
@@ -123,6 +125,15 @@ def dump_steps(out_dir, it, packed, steps, runs):
         run_floors=np.array([r["floors"] for r in runs], np.int64))
 
 
+def set_v_gates(rsr, a):
+    """The whole-run leaf's heads for the next collection: none before --run-v-heads-after refit
+    iterations, then each head whose latest held-out R2 > 0.02 (ValueRefit.gates)."""
+    if not rsr.vfit.heads:
+        return
+    g = rsr.vfit.gates() if rsr.vfit.iters >= a.run_v_heads_after else {}
+    rsr.v_gate = {k: bool(g.get(k)) for k in ("D", "T1", "T2")}
+    rsr.v_heads_on = any(rsr.v_gate.values())
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--init", default="unified_m3_d512_121.pt", help="distilled starting point")
@@ -176,9 +187,103 @@ def main():
     ap.add_argument("--search-samples", type=int, default=2)
     ap.add_argument("--search-mass", type=float, default=0.95)
     ap.add_argument("--search-tau", type=float, default=0.01)
+    ap.add_argument("--search-fp16", action="store_true",
+                    help="fight search's leaf values and priors in fp16 (search.eval_and_prior; default fp32: "
+                         "fp16 is slower on the server's small batches)")
     ap.add_argument("--distill-coef", type=float, default=1.0)
+    ap.add_argument("--run-search", default="",
+                    help="M10: run search on these live decisions while collecting (e.g. "
+                         "card_reward,shop,travel,event): options valued by rollouts to the act boss + boss "
+                         "playouts; the decision acts from the searched choice and the policy is "
+                         "distilled toward the searched policy (runsearch.RunSearcher.target)")
+    ap.add_argument("--run-k", type=int, default=3)
+    ap.add_argument("--run-worlds", type=int, default=4, help="routes: sampled worlds per option")
+    ap.add_argument("--run-boss-plays", type=int, default=2, help="routes: boss playouts per world")
+    ap.add_argument("--run-deck-plays", type=int, default=8, help="deck changes: boss playouts")
+    ap.add_argument("--run-max-live", type=int, default=6, help="slots playing live runs")
+    ap.add_argument("--run-w-dmg", type=float, default=0.5)
+    ap.add_argument("--run-z", type=float, default=1.0)
+    ap.add_argument("--run-frac", type=float, default=1.0,
+                    help="fraction of eligible live decisions searched (the rest play unsearched)")
+    ap.add_argument("--run-dump", default=None, help="jsonl: one line per searched run decision")
+    ap.add_argument("--run-acts", default="1",
+                    help="run search horizon in act bosses (1 = the next act boss; 2 = through the "
+                         "next act to its boss; the final boss always ends it); comma list = per "
+                         "act of the decision, e.g. 1,2")
+    ap.add_argument("--run-compare-acts", type=int, default=0,
+                    help="horizon test: also value every option at this horizon (dumped only)")
+    ap.add_argument("--run-rounds", type=int, default=1,
+                    help="sequential playouts: up to this many rounds per decision, stopping when "
+                         "the leader beats every option by z or cannot at the full budget")
+    ap.add_argument("--run-final-margin", type=float, default=0.0,
+                    help="run search: a final-boss win is worth 1 - m + m x hp fraction left")
+    ap.add_argument("--run-final-plays", type=int, default=0,
+                    help="run search: boss playouts per round for final-act deck decisions (0 = deck plays)")
+    ap.add_argument("--run-min-act", type=int, default=0, help="run search: only search decisions from this act index on")
+    ap.add_argument("--run-max-act", default="",
+                    help="run search: kind:act,... searches that kind only up to that act index (e.g. "
+                         "card_reward:0,card_select:0: their act-2/3 values are noise)")
+    ap.add_argument("--run-alt-leaf", default="",
+                    help='run search dump: also value every rollout with these leaf settings, e.g. {"final_margin": 0}')
+    ap.add_argument("--run-value-model", default="",
+                    help="run search: a learned run-state value (train_value.py) valuing where walks stop (--run-floors)")
+    ap.add_argument("--run-value-refit", action="store_true",
+                    help="run search: refit --run-value-model every iteration on its floor-horizon rollouts "
+                         "(n-step TD) and live travel decisions (act cleared), alphaslayer/unified/valuefit.py")
+    ap.add_argument("--run-v-dmg", type=float, default=0.0,
+                    help="whole-run leaf: weight of the share of the act boss's hp removed when it is not beaten "
+                         "(partial credit; Queen is beaten 2%%); needs --run-value-refit")
+    ap.add_argument("--run-v-future", type=float, default=0.0,
+                    help="whole-run leaf: weight of P(clear each later act) from the state (credits choices that "
+                         "build for later acts); needs --run-value-refit")
+    ap.add_argument("--run-v-heads-after", type=int, default=3,
+                    help="whole-run leaf: refit iterations of the extra heads before the search uses them "
+                         "(after that, each head while its held-out R2 > 0.02)")
+    ap.add_argument("--vfit-head-lr", type=float, default=3e-4,
+                    help="whole-run leaf: lr of the extra heads' layers (the trunk keeps --vfit-lr); at 2e-6 "
+                         "they never moved (M13 it1-20)")
+    ap.add_argument("--vfit-window", type=int, default=6, help="--run-value-refit: iterations of replay")
+    ap.add_argument("--vfit-steps", type=int, default=100, help="--run-value-refit: gradient steps per iteration")
+    ap.add_argument("--vfit-lr", type=float, default=2e-6,
+                    help="--run-value-refit: 150 steps at 5e-5 overfit (held-out CE worse than frozen V); 100 at 2e-6 beat frozen")
+    ap.add_argument("--vfit-mc-weight", type=float, default=1.0, help="--run-value-refit: weight of live-run rows")
+    ap.add_argument("--run-compare-floors", action="store_true",
+                    help="run search dump: also value every floor-horizon arm by a full walk to the boss")
+    ap.add_argument("--run-floors", type=int, default=0,
+                    help="run search with --run-value-model: walked rollouts stop after this many map steps")
+    ap.add_argument("--run-path-out", default="",
+                    help="run search: append every walked rollout\'s map-step states and outcome here (value training data)")
+    ap.add_argument("--run-reseed", action="store_true",
+                    help="run search: walked rollouts re-roll randomness from (world, floor) at every room")
+    ap.add_argument("--run-compare-reseed", action="store_true",
+                    help="run search dump: also play every walked arm with reseeding flipped")
+    ap.add_argument("--run-teleport-deck", action="store_true",
+                    help="run search: value deck changes by teleporting the deck straight to the act boss "
+                         "(one boss fight) instead of walking there (the default)")
+    ap.add_argument("--run-compare-walk", action="store_true",
+                    help="run search dump: also value every deck decision the other way (teleport vs walk)")
+    ap.add_argument("--run-death-leaf", action="store_true",
+                    help="run search: a death before the horizon is worth w_dmg x fatal-fight damage x P(win) at its entry (needs the critic)")
+    ap.add_argument("--run-min-units", type=int, default=0,
+                    help="run search: no option is called better on fewer paired units (worlds/playouts)")
+    ap.add_argument("--run-futility", type=float, default=1.0,
+                    help="run search: before --run-min-units, stop only if t*sqrt(budget/used) < z*this")
+    ap.add_argument("--run-deck-worlds", type=int, default=4,
+                    help="deck changes with --run-acts > 1: worlds per round")
+    ap.add_argument("--run-value-leaf", action="store_true",
+                    help="run search leaf = the run critic's P(win) after the horizon boss (needs "
+                         "--run-critic; it is refit every iteration, so the leaf improves with it)")
     ap.add_argument("--no-graphs", dest="graphs", action="store_false",
                     help="collection: eager bf16 policy passes instead of recorded GPU graphs (graphrun.py)")
+    ap.add_argument("--rollout-ckpt", default="",
+                    help="run search: rollouts play this small distilled net (distill_rollout.py), fixed during training")
+    ap.add_argument("--rs-threads", type=int, default=0,
+                    help="run search: answer rollout decisions on this many worker threads (0 = the server loop)")
+    ap.add_argument("--probe-arg", action="append", default=[],
+                    help="extra game flag, e.g. --probe-arg=--probe-encode (search_eval.py's speed flags)")
+    ap.add_argument("--graph-compile", default="",
+                    help="torch.compile mode for the captured inference graphs ('' = eager kernels; "
+                         "'default' halves a pass, 'max-autotune-no-cudagraphs' more, slower to compile)")
     ap.add_argument("--batch-timeout", type=float, default=None,
                     help="--pool server: seconds to wait for more requests before a network pass "
                          "(default 0.001 with --search-rooms: rollouts wait on every pass; else 0.004)")
@@ -327,15 +432,20 @@ def main():
         game_cpus = sorted(set(range(os.cpu_count())) - mine_cpus - reserved)
     pool = None
     if a.pool:
-        if a.search_rooms and a.collector_gpu >= 0:
-            raise SystemExit("--search-rooms does not support --collector-gpu")
+        if (a.search_rooms or a.run_search) and a.collector_gpu >= 0:
+            raise SystemExit("--search-rooms/--run-search do not support --collector-gpu")
+        p_args = SR.probe_args(a.search_rooms, "turn", a.search_k, a.search_mass,
+                               a.search_samples, frame_suspend=not a.timer_suspend)
+        if a.run_search:
+            p_args += [x for x in ["--probe-fight-restore", f"--probe-run-search={a.run_search}"]
+                       if x not in p_args]
+        p_args += [x for x in a.probe_arg if x not in p_args]
         pool = RunPool(n_envs=a.pool, act_cap=a.act_cap, recycle_runs=a.recycle_runs, nice=a.pool_nice,
                        cpus=game_cpus,
                        **({"game_dir": os.path.abspath(a.game_dir)} if a.game_dir else {}),
-                       extra_args=SR.probe_args(a.search_rooms, "turn", a.search_k, a.search_mass,
-                                                a.search_samples, frame_suspend=not a.timer_suspend),
+                       extra_args=p_args,
                        batch_timeout=a.batch_timeout if a.batch_timeout is not None
-                       else (0.001 if a.search_rooms else 0.004),
+                       else (0.001 if a.search_rooms or a.run_search else 0.004),
                        out_dir=f"/tmp/alphaslayer_pool_{arm}_")
         # Tear the pool down on any exit, including SIGTERM (earlyoom), so no game outlives us.
         import atexit
@@ -370,13 +480,84 @@ def main():
     graphs = None
     if a.graphs:
         from alphaslayer.unified.graphrun import GraphRunner
-        graphs = GraphRunner(net, dev)       # replays read the live weights: updates need no recapture
+        graphs = GraphRunner(net, dev, compile_mode=a.graph_compile or None)       # replays read the live weights: updates need no recapture
+
+    # M10: run search (shop, card reward, route); its rollouts play the greedy policy
+    rsr = None
+    vfit_path = a.out + ".value.pt"
+    if a.run_search:
+        if not a.pool:
+            raise SystemExit("--run-search needs --pool")
+        if a.run_value_leaf and critic is None:
+            raise SystemExit("--run-value-leaf needs --run-critic")
+        greedy_run = make_policy(net, vocab, dev, a.bf16, a.loop_policy, lambda *x: None, greedy=True,
+                                 graphs=graphs)
+        # rollouts may play a small distilled net (distill_rollout.py); live play keeps net
+        rnet, rloop, rgraphs = net, a.loop_policy, graphs
+        if a.rollout_ckpt:
+            rnet, rloop = load_net(a.rollout_ckpt, dev)[0].eval(), "1"
+            if a.graphs:
+                from alphaslayer.unified.graphrun import GraphRunner
+                rgraphs = GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
+        rsr = RunSearcher(net, vocab, dev, make_greedy_actions(rnet, vocab, dev, a.bf16, rloop, rgraphs),
+                          kinds=a.run_search.split(","), k=a.run_k, worlds=a.run_worlds,
+                          boss_plays=a.run_boss_plays, deck_plays=a.run_deck_plays,
+                          max_live=a.run_max_live, w_hp=a.w_hp, w_act=a.w_act, w_dmg=a.run_w_dmg,
+                          z=a.run_z, dump=a.run_dump, frac=a.run_frac, acts=[int(x) for x in a.run_acts.split(',')],
+                          compare_acts=a.run_compare_acts or None, rounds=a.run_rounds,
+                          deck_worlds=a.run_deck_worlds, min_units=a.run_min_units, futility=a.run_futility, death_leaf=a.run_death_leaf, final_margin=a.run_final_margin,
+                          final_plays=a.run_final_plays or None, min_act=a.run_min_act,
+                          max_act={k: int(v) for k, v in (x.split(":") for x in a.run_max_act.split(",") if x)},
+                          alt_leaf=json.loads(a.run_alt_leaf) if a.run_alt_leaf else None,
+                          walk_deck=not a.run_teleport_deck, reseed=a.run_reseed, compare_reseed=a.run_compare_reseed, path_out=a.run_path_out or None,
+                          value_net=load_net(a.run_value_model, dev)[0].eval() if a.run_value_model else None,
+                          floors=a.run_floors, compare_floors=a.run_compare_floors,
+                          v_dmg=a.run_v_dmg, v_future=a.run_v_future, compare_walk=a.run_compare_walk, critic=critic if a.run_value_leaf else None)
+        if a.run_value_refit:
+            if not (rsr.value_net is not None and a.run_floors > 0):
+                raise SystemExit("--run-value-refit needs --run-value-model and --run-floors")
+            from alphaslayer.unified.valuefit import ValueRefit
+            rsr.vfit = ValueRefit(rsr.value_net, vocab, dev, window=a.vfit_window, steps=a.vfit_steps,
+                                  lr=a.vfit_lr, mc_weight=a.vfit_mc_weight,
+                                  heads=bool(a.run_v_dmg or a.run_v_future), head_lr=a.vfit_head_lr)
+            from alphaslayer.unified.valuefit import HEADS_V
+            fresh_heads = rsr.vfit.heads
+            if a.resume and os.path.exists(vfit_path):
+                vs = torch.load(vfit_path, map_location=dev, weights_only=False)
+                rsr.value_net.load_state_dict(vs["model"])
+                # a heads state from before HEADS_V (one optimizer group, heads never fit): keep
+                # the model, restart the heads, their optimizer and their warmup
+                if not rsr.vfit.heads or vs.get("heads_v") == HEADS_V:
+                    rsr.vfit.opt.load_state_dict(vs["opt"])
+                    rsr.vfit.iters = vs.get("iters", 0) if vs.get("heads") == rsr.vfit.heads else 0
+                    rsr.vfit.r2 = vs.get("r2", {})
+                    fresh_heads = False
+                print("run value model resumed from " + vfit_path
+                      + ("; extra heads restarted" if fresh_heads else ""), flush=True)
+            if fresh_heads:
+                rsr.vfit.reinit_heads()
+            set_v_gates(rsr, a)
+        if graphs is not None and rsr.value_net is not None:
+            # the leaf value of every finished rollout (~25k per iteration) from a graph replay
+            from alphaslayer.unified.graphrun import GraphRunner
+            rsr.value_graphs = GraphRunner(rsr.value_net, dev, compile_mode=a.graph_compile or None)
+        if a.rs_threads > 0:
+            # rollout decisions answered on worker threads (RunPool RollWorkers), each with its
+            # own graphs and CUDA stream; replays read the live weights like the main runner's
+            from alphaslayer.unified.graphrun import GraphRunner
+            # the interpreter lock passes between the server loop and the rollout threads at most
+            # every switch interval (default 5 ms, a rollout pass is ~2 ms): shorten it
+            sys.setswitchinterval(float(os.environ.get("ALPHASLAYER_SWITCH_INTERVAL", sys.getswitchinterval())))
+            rsr.policy_workers = [make_greedy_actions(rnet, vocab, dev, a.bf16, rloop,
+                                                      GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
+                                                      if a.graphs else None)
+                                  for _ in range(a.rs_threads)]
 
     def act_policy(kinds, obs, legal, idxs, buf, qs=None, rolls=None):
         return make_policy(net, vocab, dev, a.bf16, a.loop_policy,
                            lambda *x: learner_sink(buf, *x), ptime,
                            search_tau=a.search_tau if a.search_rooms else None,
-                           graphs=graphs)(kinds, obs, legal, idxs, qs=qs, rolls=rolls)
+                           graphs=graphs, run_search=rsr)(kinds, obs, legal, idxs, qs=qs, rolls=rolls)
 
     # M9: the probe's search requests (prior, rollout choices, leaf values), same network
     search = None
@@ -384,7 +565,7 @@ def main():
         roll = make_policy(net, vocab, dev, a.bf16, a.loop_policy, lambda *x: None, greedy=True, graphs=graphs)
         search = SR.make_search(net, vocab, dev,
                                 lambda obs, legal: roll(["combat"] * len(obs), obs, legal, [0] * len(obs)),
-                                w_hp=a.w_hp, w_act=a.w_act, w_fight=a.w_fight)
+                                w_hp=a.w_hp, w_act=a.w_act, w_fight=a.w_fight, half=a.search_fp16)
 
     # ---- a second collector process on the other GPU (alphaslayer/unified/collector.py) ----
     worker = None
@@ -427,7 +608,7 @@ def main():
         if a.trainer_cpus:
             os.sched_setaffinity(0, mine_cpus)
         te = time.time()
-        res, per_batch, per_run = [], [], []
+        res, per_batch, per_run, ev_fights = [], [], [], []
         sink = lambda *x: None
         for e in range(1, a.eval_iters + 1):
             # run ids are labels only (unique, so a result maps back to its job); the seed
@@ -438,7 +619,8 @@ def main():
                     for r in range(a.eval_runs_per_env) for i in range(a.envs)]
             pol = make_policy(net, vocab, dev, a.bf16, a.loop_policy, sink,
                               greedy=not a.eval_sample)
-            pool.run(jobs, pol, deadline_s=a.collect_timeout, on_restart=lambda i: None)
+            pool.run(jobs, pol, deadline_s=a.collect_timeout, on_restart=lambda i: None,
+                     on_fight=lambda env, fr: ev_fights.append(fr))
             rr = list(pool.results)
             by_run = {j["run"]: j for j in jobs}
             per_run += [{"seed": by_run[r.run]["seed"], "character": by_run[r.run]["character"],
@@ -453,6 +635,17 @@ def main():
         print(f"eval {tag} {'sampled' if a.eval_sample else 'greedy'} runs={n} win={win:.3f} a1={a1:.3f} a2={a2:.3f} | per batch win "
               + " ".join(f"{f(b, lambda r: r.won):.3f}" for b in per_batch)
               + f" | {time.time() - te:.0f}s", flush=True)
+        # fights: per act (all rooms) and per boss, so a change shows WHERE runs are won or lost
+        if ev_fights:
+            by_act, by_boss = collections.defaultdict(lambda: [0, 0]), collections.defaultdict(lambda: [0, 0])
+            for fr in ev_fights:
+                by_act[fr.act][0] += int(fr.won); by_act[fr.act][1] += 1
+                if fr.room == "Boss":
+                    by_boss[fr.encounter][0] += int(fr.won); by_boss[fr.encounter][1] += 1
+            print(f"eval {tag} fights | win {sum(w for w, _ in by_act.values()) / max(1, len(ev_fights)):.3f} of "
+                  f"{len(ev_fights)} | by act " + " ".join(f"a{k + 1}={w / max(1, n):.3f}/{n}" for k, (w, n) in sorted(by_act.items()))
+                  + " | bosses " + " ".join(f"{e.split('_BOSS')[0]}={w}/{n}" for e, (w, n) in sorted(by_boss.items())),
+                  flush=True)
         # per-run outcomes, for paired comparisons between checkpoints (same seeds)
         os.makedirs(os.path.join(HERE, "..", "logs", "eval_runs"), exist_ok=True)
         with open(os.path.join(HERE, "..", "logs", "eval_runs",
@@ -564,12 +757,12 @@ def main():
                                 "loop_policy": a.loop_policy})
             def collect_policy(k, o, l, i, qs=None, rolls=None):
                 return act_policy(k, o, l, i, buf, qs, rolls)
-            collect_policy.takes_q = search is not None
+            collect_policy.takes_q = search is not None or rsr is not None
             # rollout choices ride in the live pass (same net, loop count and precision)
-            collect_policy.takes_rolls = search is not None and a.loop_policy != "adaptive"
+            collect_policy.takes_rolls = (search is not None or rsr is not None) and a.loop_policy != "adaptive"
             pool.run(mine, collect_policy, on_fight=on_fight,
                      on_terminal=on_terminal, on_restart=on_restart,
-                     deadline_s=a.collect_timeout, search=search)
+                     deadline_s=a.collect_timeout, search=search, run_search=rsr)
             results = list(pool.results)
             st_ = dict(pool.stats)
             pool_line = (f"pool: policy {pool.policy_s:.0f}s (encode {ptime['encode']:.0f} "
@@ -669,6 +862,15 @@ def main():
         rc_line = ""
         if critic is not None:
             rc_line = run_critic_potentials(critic, packed, steps, buf.runs, a, bootstrap)
+        if rsr is not None and rsr.vfit is not None:
+            tv = time.time()
+            print(f"    {rsr.vfit.end_iteration(steps)} | {time.time() - tv:.0f}s", flush=True)
+            if rsr.vfit.heads:
+                set_v_gates(rsr, a)
+                on = [k for k, v in rsr.v_gate.items() if v]
+                print(f"    run search: whole-run leaf {'on: ' + ' '.join(on) if on else 'off'} "
+                      f"(dmg {a.run_v_dmg}, future {a.run_v_future}; held-out R2 "
+                      + " ".join(f"{k} {v:+.3f}" for k, v in rsr.vfit.r2.items()) + ")", flush=True)
         if a.dump_steps:
             dump_steps(a.dump_steps, it, packed, steps, buf.runs)
         if a.collect_only:
@@ -737,31 +939,45 @@ def main():
             rng.shuffle(batches)
             opt.zero_grad(set_to_none=True)
             for bi, idx in enumerate(batches):
-                inp, _ = DS.make_batch([(packed, i) for i in idx])
-                inp = to_torch(inp, dev)
-                ix = torch.as_tensor(idx, device=dev)
-                tgt = {k: v[ix] for k, v in T_dev.items()}
-                tgt["cand_mask"] = inp["cand_mask"]
-                if "search_p" in tgt:          # to this batch's candidate width
-                    w_ = tgt["cand_mask"].shape[1]
-                    sp_ = tgt["search_p"][:, :w_]
-                    if sp_.shape[1] < w_:
-                        sp_ = F.pad(sp_, (0, w_ - sp_.shape[1]))
-                    tgt["search_p"] = sp_
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16):
-                    out = net(inp, loop_rows=tgt["loop"])
-                    anchor_logp = None
-                    if kl_coef > 0:
-                        with torch.no_grad():
-                            anchor_logp = F.log_softmax(
-                                anchor(inp, loop_rows=tgt["loop"])["logits"].float(), -1)
-                total, parts = P.ppo_loss(out, tgt, clip=a.clip, ent_coef=a.ent_coef,
-                                          vf_coef=a.vf_coef, aux_coef=a.aux_coef,
-                                          run_weight=a.run_weight, anchor_logp=anchor_logp,
-                                          kl_coef=kl_coef, kind_weight=a.kind_weight,
-                                          kl_run_mult=a.kl_run_mult,
-                                          distill_coef=a.distill_coef if a.search_rooms else 0.0)
-                (total / a.accum).backward()
+                oom = False
+                try:
+                    inp, _ = DS.make_batch([(packed, i) for i in idx])
+                    inp = to_torch(inp, dev)
+                    ix = torch.as_tensor(idx, device=dev)
+                    tgt = {k: v[ix] for k, v in T_dev.items()}
+                    tgt["cand_mask"] = inp["cand_mask"]
+                    if "search_p" in tgt:          # to this batch's candidate width
+                        w_ = tgt["cand_mask"].shape[1]
+                        sp_ = tgt["search_p"][:, :w_]
+                        if sp_.shape[1] < w_:
+                            sp_ = F.pad(sp_, (0, w_ - sp_.shape[1]))
+                        tgt["search_p"] = sp_
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16):
+                        out = net(inp, loop_rows=tgt["loop"])
+                        anchor_logp = None
+                        if kl_coef > 0:
+                            with torch.no_grad():
+                                anchor_logp = F.log_softmax(
+                                    anchor(inp, loop_rows=tgt["loop"])["logits"].float(), -1)
+                    total, parts = P.ppo_loss(out, tgt, clip=a.clip, ent_coef=a.ent_coef,
+                                              vf_coef=a.vf_coef, aux_coef=a.aux_coef,
+                                              run_weight=a.run_weight, anchor_logp=anchor_logp,
+                                              kl_coef=kl_coef, kind_weight=a.kind_weight,
+                                              kl_run_mult=a.kl_run_mult,
+                                              distill_coef=a.distill_coef if a.search_rooms or a.run_search else 0.0)
+                    (total / a.accum).backward()
+                except torch.OutOfMemoryError:
+                    oom = True
+                if oom:
+                    # one oversized minibatch (M13 it43: the anchor forward, 17.5 of 20 GB in use)
+                    # costs that minibatch and this step's accumulated gradient, not the run.
+                    # Freed outside the except: its traceback holds the forward's activations
+                    inp = tgt = out = anchor_logp = total = parts = None
+                    opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    print(f"    train: GPU out of memory on a minibatch of {len(idx)} "
+                          f"({int(sum(n_tok[i] for i in idx))} tokens); skipped", flush=True)
+                    continue
                 for k, v in parts.items():
                     agg[k] += float(v.detach())
                 nb += 1
@@ -814,25 +1030,43 @@ def main():
               f"crash/stall/relaunch={env_fail[0]}/{env_fail[1]}/{env_fail[2]} "
               f"collect {collect_s:.0f}s train {train_s:.0f}s {pool_line}", flush=True)
         print(f"    adv by kind (raw/normalised mean) | {adv_line}", flush=True)
+        if rsr is not None:
+            n_r = [s_ for s_ in steps if s_.target is not None and s_.kind != "combat"]
+            rs_ = pool.rs_stats
+            print(f"    run search | searched {rs_['searched']} live decisions (skipped {rs_['skipped']}), "
+                  f"targets {len(n_r)} ({dict(collections.Counter(s_.kind for s_ in n_r))}), "
+                  f"changed {rsr.picks['changed']}/{rsr.picks['searched']} picks (no signal {rsr.picks.get('no_target', 0)}), rollouts {rs_['rollouts']} "
+                  f"(failed {rs_['rollouts_failed']}), {rs_['search_s'] / max(1, rs_['searched']):.0f}s each, "
+                  f"extra rounds {rs_['extra_rounds']}"
+                  + (f", value leaf mean {rsr.leaf_stats['v_sum'] / max(1, rsr.leaf_stats['valued']):.3f} "
+                     f"({rsr.leaf_stats['valued']} won playouts)" if rsr.leaf_stats['valued'] else ""),
+                  flush=True)
+            rsr.leaf_stats.clear()
+            rsr.picks = {"searched": 0, "changed": 0}
         if a.search_rooms:
-            n_s = sum(1 for s_ in steps if s_.target is not None)
+            n_s = sum(1 for s_ in steps if s_.target is not None and s_.kind == "combat")
             # how far the search moves the policy: mean max pi' and how often pi' sampled a move
             # other than its own top choice
             print(f"    search | searched {n_s} decisions ({n_s / max(1, len(steps)):.1%}), "
                   f"leaf evals {pool.leaf_evals}, search msgs {pool.search_msgs}, distill CE "
-                  f"{agg['distill'] / max(1, nb):.4f}, pi' max {np.mean([s_.target.max() for s_ in steps if s_.target is not None] or [0]):.3f}",
+                  f"{agg['distill'] / max(1, nb):.4f}, pi' max {np.mean([s_.target.max() for s_ in steps if s_.target is not None and s_.kind == "combat"] or [0]):.3f}",
                   flush=True)
         if cur_line:
             print(cur_line, flush=True)
         print(f"    top actions | {collapse} | deaths {dict(deaths.most_common(4))} | bosses "
               + " ".join(f"{e.split('_BOSS')[0]}={w}/{t}" for e, (w, t) in sorted(boss.items())),
               flush=True)
+        if rsr is not None and rsr.vfit is not None:
+            torch.save(rsr.vfit.state(), vfit_path + ".tmp")
+            os.replace(vfit_path + ".tmp", vfit_path)
         if critic is not None:
             torch.save(critic.__dict__, critic_path + ".tmp")
             os.replace(critic_path + ".tmp", critic_path)
         torch.save({"model": net.state_dict(), "opt": opt.state_dict(), "iter": it,
                     "cfg": net.cfg, "sizes": ck["sizes"], "args": vars(a)}, a.out + ".tmp")
         os.replace(a.out + ".tmp", a.out)
+        if a.eval_every and it % a.eval_every == 0:     # keep each evaluated policy (rollback)
+            shutil.copyfile(a.out, a.out.replace(".pt", "") + f"_it{it}.pt")
 
 
 if __name__ == "__main__":

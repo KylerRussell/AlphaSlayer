@@ -23,7 +23,9 @@ Candidates are NEVER truncated: dropping one would silently misalign the chosen 
 """
 from __future__ import annotations
 
+import base64
 import math
+import os
 import zlib
 
 import numpy as np
@@ -444,6 +446,220 @@ def encode_one(kind: str, obs: dict, legal: list, vocab: Vocab, trunc: dict) -> 
     return d
 
 
+# ---- the probe's encoding (--probe-encode) ----------------------------------------------------
+
+ENC_VERSION = 1
+# ALPHASLAYER_VERIFY_ENC=1: every probe-encoded decision is also encoded here and compared
+VERIFY_ENC = os.environ.get("ALPHASLAYER_VERIFY_ENC") == "1"
+VERIFY_STATS = {"checked": 0, "mismatched": 0, "examples": []}
+
+
+def decode_enc(b64: str) -> _Dec:
+    """The probe's encoding (probe/src/Encoder.cs EncodeBase64) back into the _Dec that
+    encode_one builds from the same decision."""
+    buf = base64.b64decode(b64)
+    i32 = np.frombuffer(buf, "<i4")
+    f32 = np.frombuffer(buf, "<f4")
+    pos = [0]
+
+    def ints(n):
+        a = i32[pos[0]:pos[0] + n].tolist(); pos[0] += n; return a
+
+    def flts(n):
+        a = f32[pos[0]:pos[0] + n].tolist(); pos[0] += n; return a
+
+    def one():
+        return ints(1)[0]
+
+    def pairs(k):                                   # k x (int32 id, float32 amount)
+        out = [(int(i32[pos[0] + 2 * j]), float(f32[pos[0] + 2 * j + 1])) for j in range(k)]
+        pos[0] += 2 * k
+        return out
+
+    def rows(n, w, f):
+        flat = f(n * w)
+        return [flat[k * w:(k + 1) * w] for k in range(n)]
+
+    if one() != ENC_VERSION:
+        raise ValueError("probe encoding version mismatch")
+    d = _Dec()
+    d.ctx_ids, d.ctx_f = ints(7), flts(F_CTX)
+    n = one(); d.card_ids, d.card_f = rows(n, 7, ints), rows(n, F_CARD, flts)
+    n = one(); d.ent_ids, d.ent_f = rows(n, 3, ints), rows(n, F_ENT, flts)
+    for _ in range(n):
+        d.epow.append(pairs(one()))
+    d.ppow = pairs(one())
+    n = one(); d.orb_ids, d.orb_f = ints(n), rows(n, F_ORB, flts)
+    n = one(); d.relic_ids, d.relic_f = ints(n), rows(n, F_RELIC, flts)
+    n = one(); d.pot_ids, d.pot_f = ints(n), rows(n, F_POT, flts)
+    n = one(); d.map_ids, d.map_f = ints(n), rows(n, F_MAP, flts)
+    n = one(); d.cand_ids, d.cand_f, d.cand_ref = rows(n, 6, ints), rows(n, F_CAND, flts), rows(n, 4, ints)
+    for _ in range(n):
+        d.cand_list_cards.append(ints(one()))
+        d.cand_list_toks.append(ints(one()))
+    d.trunc = dict(zip(("cards", "ents", "epow", "map"), ints(4)))
+    if pos[0] * 4 != len(buf):
+        raise ValueError(f"probe encoding: {len(buf) - pos[0] * 4} trailing bytes")
+    return d
+
+
+class LazyEnc:
+    """The probe's encoding of one decision, decoded (decode_enc) only when something reads a
+    field. Most decisions are rollout decisions that are only batched for a forward pass:
+    encode_batch reads their bytes straight into the padded arrays (_batch_from_enc), skipping
+    decode_enc's Python lists (148 us of the server's GIL per decision, ~5x the batch path)."""
+    __slots__ = ("b64", "_d")
+
+    def __init__(self, b64: str):
+        self.b64, self._d = b64, None
+
+    def decoded(self) -> _Dec:
+        if self._d is None:
+            self._d = decode_enc(self.b64)
+        return self._d
+
+    def __getattr__(self, k):                 # a _Dec field: decode on first use
+        if k.startswith("__") or k in LazyEnc.__slots__:
+            raise AttributeError(k)
+        return getattr(self.decoded(), k)
+
+
+def _batch_from_enc(bufs: list, trunc: dict) -> dict:
+    """encode_batch's arrays for probe encodings, read from the bytes with numpy slices (same
+    layout as decode_enc; equal to encode_batch of the decoded decisions, tested on recorded
+    rollouts of every kind)."""
+    secs = []
+    for buf in bufs:
+        if len(buf) % 4:
+            raise ValueError("probe encoding: length not a multiple of 4")
+        i32 = np.frombuffer(buf, "<i4")
+        f32 = i32.view("<f4")
+        if int(i32[0]) != ENC_VERSION:
+            raise ValueError("probe encoding version mismatch")
+        p = 1
+        s = {"ctx_ids": i32[p:p + 7]}; p += 7
+        s["ctx_f"] = f32[p:p + F_CTX]; p += F_CTX
+        for key, w_ids, w_f in (("card", 7, F_CARD), ("ent", 3, F_ENT)):
+            n = int(i32[p]); p += 1
+            s[key + "_ids"] = i32[p:p + n * w_ids].reshape(n, w_ids); p += n * w_ids
+            s[key + "_f"] = f32[p:p + n * w_f].reshape(n, w_f); p += n * w_f
+        epow = []
+        for _ in range(s["ent_ids"].shape[0]):
+            k = int(i32[p]); p += 1
+            epow.append((i32[p:p + 2 * k:2], f32[p + 1:p + 2 * k:2])); p += 2 * k
+        s["epow"] = epow
+        k = int(i32[p]); p += 1
+        s["ppow"] = (i32[p:p + 2 * k:2], f32[p + 1:p + 2 * k:2]); p += 2 * k
+        for key, w_f in (("orb", F_ORB), ("relic", F_RELIC), ("pot", F_POT), ("map", F_MAP)):
+            n = int(i32[p]); p += 1
+            s[key + "_ids"] = i32[p:p + n]; p += n
+            s[key + "_f"] = f32[p:p + n * w_f].reshape(n, w_f); p += n * w_f
+        n = int(i32[p]); p += 1
+        s["cand_ids"] = i32[p:p + 6 * n].reshape(n, 6); p += 6 * n
+        s["cand_f"] = f32[p:p + n * F_CAND].reshape(n, F_CAND); p += n * F_CAND
+        s["cand_ref"] = i32[p:p + 4 * n].reshape(n, 4); p += 4 * n
+        cl = []
+        for _ in range(n):
+            k = int(i32[p]); cards = i32[p + 1:p + 1 + k]; p += 1 + k
+            k = int(i32[p]); toks = i32[p + 1:p + 1 + k]; p += 1 + k
+            cl.append((cards, toks))
+        s["clist"] = cl
+        for key, v in zip(("cards", "ents", "epow", "map"), i32[p:p + 4].tolist()):
+            trunc[key] = trunc.get(key, 0) + v
+        p += 4
+        if p != len(i32):
+            raise ValueError(f"probe encoding: {4 * (len(i32) - p)} trailing bytes")
+        secs.append(s)
+
+    B = len(secs)
+    out = {"ctx_ids": np.stack([s["ctx_ids"] for s in secs]).astype(np.int64),
+           "ctx_f": np.stack([s["ctx_f"] for s in secs]).astype(np.float32)}
+
+    def pad(key, width, dtype, fill=0, mask=None):
+        n = max(1, max(len(s[key]) for s in secs))
+        a = np.full((B, n, width) if width else (B, n), fill, dtype=dtype)
+        m = np.zeros((B, n), bool)
+        for b, s in enumerate(secs):
+            r = s[key]
+            if len(r):
+                a[b, :len(r)] = r
+                m[b, :len(r)] = True
+        out[key] = a
+        if mask:
+            out[mask] = m
+
+    pad("card_ids", 7, np.int64, mask="card_mask"); pad("card_f", F_CARD, np.float32)
+    pad("ent_ids", 3, np.int64, mask="ent_mask"); pad("ent_f", F_ENT, np.float32)
+    ne = out["ent_ids"].shape[1]
+    ep = max(1, max((len(ids) for s in secs for ids, _ in s["epow"]), default=0))
+    out["epow_ids"] = np.zeros((B, ne, ep), np.int64)
+    out["epow_amt"] = np.zeros((B, ne, ep), np.float32)
+    out["epow_mask"] = np.zeros((B, ne, ep), bool)
+    for b, s in enumerate(secs):
+        for j, (ids, amt) in enumerate(s["epow"]):
+            out["epow_ids"][b, j, :len(ids)] = ids
+            out["epow_amt"][b, j, :len(ids)] = amt
+            out["epow_mask"][b, j, :len(ids)] = True
+    for s in secs:
+        s["ppow_ids"], s["ppow_amt"] = s["ppow"]
+    pad("ppow_ids", 0, np.int64, mask="ppow_mask"); pad("ppow_amt", 0, np.float32)
+    for key in ("orb", "relic", "pot", "map"):
+        pad(key + "_ids", 0, np.int64, mask=key + "_mask")
+        pad(key + "_f", {"orb": F_ORB, "relic": F_RELIC, "pot": F_POT, "map": F_MAP}[key], np.float32)
+    pad("cand_ids", 6, np.int64, mask="cand_mask"); pad("cand_f", F_CAND, np.float32)
+    pad("cand_ref", 4, np.int64, fill=-1)
+    L = max(1, max((len(x) for s in secs for c, t in s["clist"] for x in (c, t)), default=0))
+    A = out["cand_ids"].shape[1]
+    for key, j in (("clist_cards", 0), ("clist_toks", 1)):
+        arr = np.zeros((B, A, L), np.int64)
+        for b, s in enumerate(secs):
+            for c, pair in enumerate(s["clist"]):
+                arr[b, c, :len(pair[j])] = pair[j]
+        out[key] = arr
+    return out
+
+
+_DEC_FIELDS = ("ctx_ids", "ctx_f", "card_ids", "card_f", "ent_ids", "ent_f", "epow", "ppow", "orb_ids",
+               "orb_f", "relic_ids", "relic_f", "pot_ids", "pot_f", "map_ids", "map_f", "cand_ids",
+               "cand_f", "cand_ref", "cand_list_cards", "cand_list_toks")
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b)
+                and all(_same(x, y) for x, y in zip(a, b)))
+    if isinstance(a, float) or isinstance(b, float):
+        x, y = float(np.float32(a)), float(np.float32(b))
+        return abs(x - y) <= 1e-5 * max(1.0, abs(x))
+    return int(a) == int(b)
+
+
+def verify_enc(kind, obs, legal, vocab, d: _Dec):
+    """ALPHASLAYER_VERIFY_ENC: the probe's encoding against encode_one on the same decision."""
+    ref = encode_one(kind, obs, legal, vocab, {k: 0 for k in CAPS})
+    bad = [f for f in _DEC_FIELDS if not _same(getattr(ref, f), getattr(d, f))]
+    VERIFY_STATS["checked"] += 1
+    if bad:
+        VERIFY_STATS["mismatched"] += 1
+        if len(VERIFY_STATS["examples"]) < 10:
+            f = bad[0]
+            VERIFY_STATS["examples"].append({"kind": kind, "fields": bad,
+                                             "python": str(getattr(ref, f))[:400],
+                                             "probe": str(getattr(d, f))[:400]})
+
+
+def _encoded(kind, obs, legal, vocab, trunc):
+    """encode_one, or the probe's encoding of the same decision when the message carried one."""
+    d = obs.pop("__enc__", None) if isinstance(obs, dict) else None
+    if d is None:
+        return encode_one(kind, obs, legal, vocab, trunc)
+    if VERIFY_ENC and len(obs) > 0:
+        verify_enc(kind, obs, legal, vocab, d)
+    for k, v in getattr(d, "trunc", {}).items():
+        trunc[k] = trunc.get(k, 0) + v
+    return d
+
+
 # ---- batching --------------------------------------------------------------------------------
 
 def _pad(rows, width, dtype, fill=0):
@@ -465,7 +681,12 @@ def encode_batch(decisions, vocab: Vocab, trunc: dict | None = None, keep: list 
     trunc = trunc if trunc is not None else {k: 0 for k in CAPS}
     for k in CAPS:
         trunc.setdefault(k, 0)
-    ds = [encode_one(k, o, l, vocab, trunc) for k, o, l in decisions]
+    decisions = list(decisions)
+    if (keep is None and decisions and not VERIFY_ENC
+            and all(isinstance(o, dict) and type(o.get("__enc__")) is LazyEnc for _, o, _ in decisions)):
+        # only the arrays are wanted (a rollout batch): read the bytes, never build the lists
+        return _batch_from_enc([base64.b64decode(o.pop("__enc__").b64) for _, o, _ in decisions], trunc)
+    ds = [_encoded(k, o, l, vocab, trunc) for k, o, l in decisions]
     if keep is not None:
         keep.extend(ds)
     B = len(ds)

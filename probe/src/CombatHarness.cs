@@ -381,7 +381,13 @@ public sealed class CombatHarness
     /// <summary>Suspend for one engine frame instead of a 1 ms timer (which under load sleeps
     /// for a scheduler slice). Set only while searching (--probe-search-frame-suspend): a
     /// replayed choice waited ~0.7 ms per choice on the timer, about half its cost.</summary>
-    public static bool FrameSuspend;
+    public static bool FrameSuspend = LiveFrameSuspend;
+
+    /// <summary>--probe-frame-suspend: poll on frames in live play too. The 1 ms timer was the
+    /// game side's wall-clock floor (measured 2026-10-18: faster frames bought nothing, the
+    /// polling slept on the timer); one-frame polling is what every fight search already runs
+    /// (FrameSuspend + the Settled check in Episodes.WaitForDecision).</summary>
+    public static readonly bool LiveFrameSuspend = Probe.HasFlag("probe-frame-suspend");
 
     private static async Task NextFrame()
     {

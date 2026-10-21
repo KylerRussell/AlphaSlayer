@@ -42,6 +42,12 @@ public static class RunServe
     private static StreamWriter _w;
     private static StreamReader _r;
     private static int _run, _step;
+    // per-run timing (the terminal's "timing")
+    private static System.Diagnostics.Stopwatch _tWall = new();
+    private static double _tWait;
+    private static long _tDecisions;
+    private static ulong _tFrames;
+    private static TimeSpan _tCpu;
 
     // Run search (RunSearch): every decision answered since the last room entry, and that
     // room's entry save; a rollout job's forced answers.
@@ -111,6 +117,10 @@ public static class RunServe
             }
             _step = 0;
             played++;
+            _tWall = System.Diagnostics.Stopwatch.StartNew();
+            _tWait = 0; _tDecisions = 0;
+            _tFrames = Godot.Engine.GetProcessFrames();
+            _tCpu = System.Diagnostics.Process.GetCurrentProcess().TotalProcessorTime;
 
             FightRestore.Install();
             var h = new RunHarness();
@@ -143,6 +153,18 @@ public static class RunServe
                 ["gold"] = h.Player.Gold, ["deck"] = h.Player.Deck.Cards.Count,
                 ["relics"] = h.Player.Relics.Count,
                 ["fights"] = res.fights, ["fight_wins"] = res.fightWins,
+                // where this run's wall time went: waiting on the policy server vs everything
+                // else (game work, frames); process CPU over the run; frames run
+                ["timing"] = new Dictionary<string, object>
+                {
+                    ["wall_s"] = Math.Round(_tWall.Elapsed.TotalSeconds, 3), ["wait_s"] = Math.Round(_tWait, 3),
+                    ["decisions"] = _tDecisions, ["frames"] = Godot.Engine.GetProcessFrames() - _tFrames,
+                    ["cpu_s"] = Math.Round((System.Diagnostics.Process.GetCurrentProcess().TotalProcessorTime - _tCpu).TotalSeconds, 3),
+                    // memory at the end of the run: the managed heap vs the whole process
+                    ["gc_heap_mb"] = GC.GetGCMemoryInfo().HeapSizeBytes >> 20,
+                    ["gc_committed_mb"] = GC.GetGCMemoryInfo().TotalCommittedBytes >> 20,
+                    ["rss_mb"] = System.Diagnostics.Process.GetCurrentProcess().WorkingSet64 >> 20,
+                },
             });
             FightSearch.WriteStats();
             CardSelect.Reset();
@@ -208,11 +230,38 @@ public static class RunServe
             // --- map / path decision ---
             // (a run-search rollout valuing a deck change goes straight to the act boss)
             var teleport = RunSearch.Active && RunSearch.WorldStarted && RunSearch.Job.Teleport
-                           && h.RunState.Map?.BossMapPoint != null;
+                           && RunSearch.BossesPassed == 0 && h.RunState.Map?.BossMapPoint != null;
+            var mapObs = teleport ? null : h.MapObs();
+            if (!teleport && RunSearch.Active && RunSearch.WorldStarted)
+            {
+                // a learned run-state value's training data, and the floor horizon's leaf
+                if (RunSearch.Job.RecordPath || RunSearch.Job.Floors > 0)
+                {
+                    try
+                    {
+                        RunSearch.Path.Add(new Dictionary<string, object>
+                        {
+                            ["act"] = h.RunState.CurrentActIndex, ["floor"] = h.RunState.TotalFloor,
+                            ["enc"] = Encoder.EncodeBase64("travel", mapObs, Array.Empty<object>()),
+                        });
+                    }
+                    catch (Exception e) { if (_encFailures++ < 5) Probe.Log($"  path encode failed: {e.Message}"); }
+                }
+                if (RunSearch.Job.Floors > 0 && RunSearch.Steps >= RunSearch.Job.Floors)
+                {
+                    RunSearch.FloorsDone = RunSearch.Done = true;
+                    outcome = "rollout_floors";
+                    break;
+                }
+                RunSearch.Steps++;
+            }
             var pick = teleport ? 0
-                : await Decide("travel", h.MapObs(), legal.Select(a => (object)a.ToDict()).ToArray(), legal.Count);
+                : await Decide("travel", mapObs, legal.Select(a => (object)a.ToDict()).ToArray(), legal.Count);
             if (pick < 0) { outcome = "policy_disconnected"; break; }
 
+            // a rollout comparing options (Spec.Reseed): this floor's randomness from (world,
+            // floor), the same for every option, before the room is generated
+            if (!teleport) RunSearch.ReseedRoom(h.RunState, h.RunState.TotalFloor + 1);
             try
             {
                 await h.TravelAsync(teleport ? h.RunState.Map.BossMapPoint.coord
@@ -289,7 +338,21 @@ public static class RunServe
                 return await BossPlayoutsAsync(h, cr, turnCap);
 
             case CombatRoom cr when !cr.IsPreFinished:
-                return await FightAsync(h, cr, turnCap);
+            {
+                // a rollout prices a death before its horizon by the state it entered the fatal
+                // fight with (RunSearch.DeathObs)
+                var entry = RunSearch.Active && RunSearch.WorldStarted && RunSearch.DeathObs == null
+                    ? h.PlayerObs() : null;
+                var r = await FightAsync(h, cr, turnCap);
+                if (entry != null && h.PlayerDead)
+                {
+                    RunSearch.DeathObs = entry;
+                    RunSearch.DeathDmg = RunSearch.DamageFraction(CombatManager.Instance.DebugOnlyGetState());
+                }
+                // a boss on the way to a later act's horizon (RunSearch.Spec.Acts > 1)
+                if (r == "fight_won" && RunSearch.IsRolloutBoss(cr)) RunSearch.BossesPassed++;
+                return r;
+            }
         }
         return "none";
     }
@@ -350,13 +413,13 @@ public static class RunServe
                 // --probe-restore-stress=N: N restores at this decision (leak profiling)
                 var reps = Math.Max(1, Probe.ArgInt("probe-restore-stress", 1));
                 string res = null;
-                CombatHarness.FrameSuspend = FightSearch.FrameSuspend;
+                CombatHarness.FrameSuspend = FightSearch.FrameSuspend || CombatHarness.LiveFrameSuspend;
                 try
                 {
                     for (var rep = 0; rep < reps && res == null; rep++)
                         res = await RestoreTestAsync(h, restoreJson, gateChoice, log);
                 }
-                finally { CombatHarness.FrameSuspend = false; }
+                finally { CombatHarness.FrameSuspend = CombatHarness.LiveFrameSuspend; }
                 if (h.CurrentRoom is CombatRoom ncr) cr = ncr;
                 if (res != null) { outcome = res; break; }
             }
@@ -368,14 +431,14 @@ public static class RunServe
             {
                 var liveYield = Probe.YieldEvery;
                 if (FightSearch.YieldEvery > 0) Probe.YieldEvery = FightSearch.YieldEvery;
-                CombatHarness.FrameSuspend = FightSearch.FrameSuspend;
+                CombatHarness.FrameSuspend = FightSearch.FrameSuspend || CombatHarness.LiveFrameSuspend;
                 double[] qq; string res;
                 try
                 {
                     (qq, res) = FightSearch.TurnMode ? await SearchTurnAsync(h, restoreJson, gateChoice, log)
                                                      : await SearchAsync(h, restoreJson, gateChoice, log);
                 }
-                finally { Probe.YieldEvery = liveYield; CombatHarness.FrameSuspend = false; }
+                finally { Probe.YieldEvery = liveYield; CombatHarness.FrameSuspend = CombatHarness.LiveFrameSuspend; }
                 q = qq;
                 if (h.CurrentRoom is CombatRoom ncr) cr = ncr;
                 // could not get back to the live decision: play on from wherever the game is,
@@ -441,6 +504,7 @@ public static class RunServe
         RunSearch.Boss = cr.Encounter.Id.Entry;
         RunSearch.HpAtBoss = h.Player.Creature.CurrentHp;
         RunSearch.DeckAtBoss = h.Player.Deck.Cards.Count;
+        RunSearch.EntryObs = h.PlayerObs();
         var n = Math.Max(1, RunSearch.Job.BossPlays);
         for (var b = 0; b < n; b++)
         {
@@ -490,6 +554,7 @@ public static class RunServe
             CardSelect.Reset();
             Potions.ClearGate();
             if (!h.PlayerDead) await RunRooms.WaitForCombatEndAsync();
+            RunSearch.LeafObs.Add(won ? h.PlayerObs() : null);
         }
         RunSearch.Done = true;
         return "rollout_done";
@@ -647,13 +712,16 @@ public static class RunServe
         var order = Enumerable.Range(0, nLegal).OrderByDescending(i => prior[i]).ToList();
         var cands = new List<int>();
         double mass = 0;
+        int kMax = FightSearch.KFor(h);
+        double massMax = FightSearch.MassFor(h);
+        if (FightSearch.BossBudget(h)) FightSearch.BossSearches++;
         foreach (var i in order)
         {
-            if (cands.Count >= Math.Max(2, FightSearch.K) || (cands.Count >= 2 && mass >= FightSearch.Mass)) break;
+            if (cands.Count >= Math.Max(2, kMax) || (cands.Count >= 2 && mass >= massMax)) break;
             cands.Add(i);
             mass += prior[i];
         }
-        var S = Math.Max(1, FightSearch.Samples);
+        var S = Math.Max(1, FightSearch.SamplesFor(h));
         var leaves = new List<object>();
         var failed = false;
         foreach (var c in cands)
@@ -782,7 +850,7 @@ public static class RunServe
         try
         {
             await Send(new Dictionary<string, object> { ["t"] = "prior", ["run"] = _run, ["obs"] = obs, ["legal"] = legal });
-            var line = await _r.ReadLineAsync();
+            var line = await ReadReply();
             if (line == null) return null;
             using var doc = System.Text.Json.JsonDocument.Parse(line);
             return doc.RootElement.GetProperty("p").EnumerateArray().Select(x => x.GetDouble()).ToArray();
@@ -799,7 +867,7 @@ public static class RunServe
         try
         {
             await Send(new Dictionary<string, object> { ["t"] = "roll", ["run"] = _run, ["obs"] = obs, ["legal"] = legal });
-            var line = await _r.ReadLineAsync();
+            var line = await ReadReply();
             if (line == null) return -1;
             return Math.Clamp(ParseAction(line), 0, Math.Max(0, count - 1));
         }
@@ -813,7 +881,7 @@ public static class RunServe
         try
         {
             await Send(new Dictionary<string, object> { ["t"] = "eval", ["run"] = _run, ["leaves"] = leaves.ToArray() });
-            var line = await _r.ReadLineAsync();
+            var line = await ReadReply();
             if (line == null) return null;
             using var doc = System.Text.Json.JsonDocument.Parse(line);
             return doc.RootElement.GetProperty("v").EnumerateArray().Select(x => x.GetDouble()).ToArray();
@@ -1112,8 +1180,25 @@ public static class RunServe
                 // run search: what a rollout needs to get back here (RunSearch)
                 msg["ctx"] = new Dictionary<string, object> { ["save"] = _roomSave, ["log"] = _runLog.ToArray() };
             if (RunSearch.Active && RunSearch.Job.Verify) msg["verify"] = true;
+            if (Encoder.On)
+            {
+                // the model inputs, encoded here (Encoder); a rollout's decision needs nothing
+                // else, so --probe-enc-only-rollouts drops its observation from the message
+                try
+                {
+                    msg["enc"] = Encoder.EncodeBase64(kind, obs, legal);
+                    if (EncOnlyRollouts && RunSearch.Active && !RunSearch.Job.Verify) msg["obs"] = null;
+                }
+                catch (Exception e)
+                {
+                    if (_encFailures++ < 5) Probe.Log($"  encode failed ({kind}): {e.Message}");
+                }
+            }
+            var tw = System.Diagnostics.Stopwatch.GetTimestamp();
             await Send(msg);
-            var line = await _r.ReadLineAsync();
+            var line = await ReadReply();
+            _tWait += System.Diagnostics.Stopwatch.GetElapsedTime(tw).TotalSeconds;
+            _tDecisions++;
             if (line == null) return -1;
             if (RunSearch.Active && RunSearch.Job.Verify)
             {
@@ -1137,7 +1222,7 @@ public static class RunServe
         try
         {
             await Send(new Dictionary<string, object> { ["t"] = "next_run" });
-            var line = await _r.ReadLineAsync();
+            var line = await ReadReply();
             if (line == null) return null;
             using var doc = System.Text.Json.JsonDocument.Parse(line);
             var root = doc.RootElement;
@@ -1157,6 +1242,10 @@ public static class RunServe
                     ExpectKind = ro.TryGetProperty("expect_kind", out var ek) ? ek.GetString() : null,
                     Teleport = ro.TryGetProperty("teleport", out var tp) && tp.GetBoolean(),
                     ExpectN = ro.TryGetProperty("expect_n", out var en) ? en.GetInt32() : -1,
+                    Acts = ro.TryGetProperty("acts", out var ac) ? ac.GetInt32() : 1,
+                    Reseed = ro.TryGetProperty("reseed", out var rsd) && rsd.GetBoolean(),
+                    RecordPath = ro.TryGetProperty("record_path", out var rp) && rp.GetBoolean(),
+                    Floors = ro.TryGetProperty("floors", out var fl) ? fl.GetInt32() : 0,
                 });
                 FightSearch.RunEnabled = false;      // no fight search inside a rollout
             }
@@ -1173,6 +1262,17 @@ public static class RunServe
 
     private static Task Send(Dictionary<string, object> msg) =>
         _w.WriteLineAsync(Probe.ToJsonCompact(msg));
+
+    /// <summary>--probe-block-wait: wait for the server's reply with a BLOCKING read on the main
+    /// thread. The game is paused on the answer, so nothing needs frames meanwhile; an async read
+    /// keeps the frame loop spinning (a full core per game, measured: cpu ~ wall while 55-70% of
+    /// wall is spent waiting) and resumes only on the next frame.</summary>
+    private static readonly bool BlockWait = Probe.HasFlag("probe-block-wait");
+    private static readonly bool EncOnlyRollouts = Probe.HasFlag("probe-enc-only-rollouts");
+    private static int _encFailures;
+
+    private static Task<string> ReadReply() =>
+        BlockWait ? Task.FromResult(_r.ReadLine()) : _r.ReadLineAsync();
 
     private static int ParseAction(string line)
     {

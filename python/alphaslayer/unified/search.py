@@ -49,7 +49,8 @@ def log_prior(net, vocab, dev, obs: list, legal: list, kinds: list | None = None
     """The policy's log-probabilities (fp32), one array per decision (combat unless ``kinds``)."""
     kinds = kinds or ["combat"] * len(obs)
     b = to_torch(FT.encode_batch(list(zip(kinds, obs, legal)), vocab), dev)
-    net.eval()
+    if net.training:     # .eval() walks every submodule: ~0.8 ms a call
+        net.eval()
     lp = F.log_softmax(net(b, loop=1)["logits"].float(), -1).cpu().numpy()
     return [lp[j][:len(legal[j])] for j in range(len(obs))]
 
@@ -64,7 +65,8 @@ def leaf_values(net, vocab, dev, leaves: list, w_hp: float, w_act: float, w_figh
     if live:
         b = to_torch(FT.encode_batch([("combat", leaves[j]["obs"], leaves[j]["legal"]) for j in live],
                                      vocab), dev)
-        net.eval()
+        if net.training:     # .eval() walks every submodule: ~0.8 ms a call
+            net.eval()
         # fp32: in bf16 the small differences between sibling leaves round to exact ties
         pf = torch.sigmoid(net(b, loop=1)["aux"]["fight_win"].float()).cpu().numpy()
         for j, p in zip(live, pf):
@@ -76,9 +78,13 @@ def leaf_values(net, vocab, dev, leaves: list, w_hp: float, w_act: float, w_figh
 
 @torch.no_grad()
 def eval_and_prior(net, vocab, dev, leaves: list, pobs: list, plegal: list, w_hp: float, w_act: float,
-                   w_fight: float) -> tuple[list[float], list[np.ndarray]]:
+                   w_fight: float, half: bool = False) -> tuple[list[float], list[np.ndarray]]:
     """leaf_values(leaves) and the prior (probabilities) of each (pobs, plegal) decision in ONE
-    fp32 forward: the server answers both kinds of request with a single network pass."""
+    fp32 forward: the server answers both kinds of request with a single network pass.
+    half: the pass in fp16 instead. Faster only on big batches (32 rows: 13.1 -> 3.9 ms); the
+    server's are ~4 rows, where the casts make it SLOWER (8 rows: 3.66 -> 3.97 ms), so off by
+    default. Its 10-bit mantissa keeps sibling leaves apart where bf16's 7 bits tie them (M13
+    states: tied pairs fp32 50, fp16 65, bf16 297; pairwise order agrees with fp32 99.91%)."""
     vals = [0.0] * len(leaves)
     for j, lf in enumerate(leaves):
         if lf.get("end") == "enemies_cleared":
@@ -88,8 +94,10 @@ def eval_and_prior(net, vocab, dev, leaves: list, pobs: list, plegal: list, w_hp
            [("combat", o, l) for o, l in zip(pobs, plegal)]
     priors = []
     if rows:
-        net.eval()
-        out = net(to_torch(FT.encode_batch(rows, vocab), dev), loop=1)
+        if net.training:     # .eval() walks every submodule: ~0.8 ms a call
+            net.eval()
+        with torch.autocast("cuda", dtype=torch.float16, enabled=half):
+            out = net(to_torch(FT.encode_batch(rows, vocab), dev), loop=1)
         pf = torch.sigmoid(out["aux"]["fight_win"].float()).cpu().numpy()
         lp = F.log_softmax(out["logits"].float(), -1).cpu().numpy() if pobs else None
         for r, j in enumerate(live):
@@ -102,14 +110,14 @@ def eval_and_prior(net, vocab, dev, leaves: list, pobs: list, plegal: list, w_hp
 
 
 def make_search(net, vocab, dev, roll_policy, w_hp: float = 0.1, w_act: float = 1 / 3,
-                w_fight: float = 1.0):
+                w_fight: float = 1.0, half: bool = False):
     """The object RunPool.run(search=...) answers the probe with. ``roll_policy(obs, legal)``
     returns the rollout choices (the greedy policy, as in play)."""
     return types.SimpleNamespace(
         evaluate=lambda leaves: leaf_values(net, vocab, dev, leaves, w_hp, w_act, w_fight),
         prior=lambda obs, legal: [np.exp(x) for x in log_prior(net, vocab, dev, obs, legal)],
         eval_prior=lambda leaves, obs, legal: eval_and_prior(net, vocab, dev, leaves, obs, legal,
-                                                             w_hp, w_act, w_fight),
+                                                             w_hp, w_act, w_fight, half),
         roll=roll_policy)
 
 

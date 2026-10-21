@@ -101,6 +101,8 @@ public static class Probe
         catch (Exception e) { Log($"stale combat guard FAILED: {e}"); }
         try { CardDbDiag.Install(); }
         catch (Exception e) { Log($"card db diag FAILED: {e}"); }
+        try { HeadlessQuiet.Install(); }
+        catch (Exception e) { Log($"headless quiet FAILED: {e}"); }
 
         // Turn unguarded scene lookups into null instead of a walk through freed native
         // memory. See NodeGuard for why this is a crash rather than an exception.
@@ -421,6 +423,11 @@ public static class Probe
         }
 
         var every = YieldEvery;
+        // A rollout past its forced prefix (RunSearch.WorldStarted: the hidden future already
+        // re-rolled) needs no exactness, only the game rules: --probe-rollout-yield-every N
+        // lets its animation waits complete in place (0 = never yield; the stack check above
+        // still unwinds deep chains).
+        if (RolloutYieldEvery >= 0 && RunSearch.Active && RunSearch.WorldStarted) every = RolloutYieldEvery;
         __result = (every > 0 && ++_waitCount % every == 0)
             ? GameFrame()
             : Task.CompletedTask;
@@ -481,6 +488,10 @@ public static class Probe
 
     /// <summary>How many waits may complete synchronously between real yields.</summary>
     public static int YieldEvery = 1;
+
+    /// <summary>--probe-rollout-yield-every: YieldEvery inside a rollout after its world is
+    /// re-rolled (-1 = YieldEvery).</summary>
+    public static readonly int RolloutYieldEvery = ArgInt("probe-rollout-yield-every", -1);
 
     /// <summary>
     /// A real suspension - one that actually unwinds the stack back to the message loop.

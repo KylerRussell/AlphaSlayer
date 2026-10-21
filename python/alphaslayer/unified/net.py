@@ -29,12 +29,20 @@ randomly, which trains the net to work at any depth.
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import features as FT
+
+# Held by graph captures and the torch.compile they trigger (graphrun.py), and by every eager
+# forward: while one thread compiles, torch.fx patches nn.Module.__call__ for ALL threads, and
+# an eager forward on another thread then fails ("module is not installed as a submodule", M12:
+# a fight search on the main thread while a rollout thread compiled)
+GRAPH_LOCK = threading.RLock()
 
 AUX_HEADS = ("fight_win", "fight_hp_loss", "act_clear", "reach_act3", "floors_left")
 SEGMENTS = ("cls", "ctx", "card", "ent", "ppow", "orb", "relic", "pot", "map", "cand")
@@ -181,11 +189,11 @@ class UnifiedNet(nn.Module):
         # before the candidate group.
         cand_start = toks.shape[1] - cand.shape[1]
         cand_off = keep[:, :cand_start].sum(1)
-        toks, keep = self._pack(toks, keep)
+        toks, keep = self._pack(toks, keep, b.get("pack_n"))
         return self.in_norm(toks), keep, cand_off
 
     @staticmethod
-    def _pack(toks, keep):
+    def _pack(toks, keep, n=None):
         """Moves each row's real tokens to the front, in order, and trims to the longest row.
 
         Each group is padded to ITS batch maximum, so without this a combat row carries the
@@ -193,7 +201,8 @@ class UnifiedNet(nn.Module):
         (quadratic in length) pays for all of it: 13 GB and 0.7 s per 512-row step at 7M params.
         """
         order = torch.argsort((~keep).to(torch.int8), dim=1, stable=True)
-        n = int(keep.sum(1).max().clamp(min=1))
+        if n is None:     # b["pack_n"]: a fixed length (graphrun: no device->host sync)
+            n = int(keep.sum(1).max().clamp(min=1))
         order = order[:, :n]
         toks = toks.gather(1, order.unsqueeze(-1).expand(-1, -1, toks.shape[-1]))
         keep = keep.gather(1, order)
@@ -228,6 +237,14 @@ class UnifiedNet(nn.Module):
         out["aux"] = {k: head(cls).squeeze(-1) for k, head in self.aux.items()}
         return out
 
+    def __call__(self, *args, **kw):
+        # the lock is taken BEFORE nn.Module.__call__, the method torch.fx patches (in forward
+        # it would be too late); traced by torch.compile: no lock in the graph
+        if torch.compiler.is_compiling():
+            return super().__call__(*args, **kw)
+        with GRAPH_LOCK:
+            return super().__call__(*args, **kw)
+
     def forward(self, b: dict, loop: int | None = None, loop_rows=None) -> dict:
         """One readout per row.
 
@@ -251,6 +268,10 @@ class UnifiedNet(nn.Module):
         return self._readout(picked, keep, b, cand_off)
 
     def forward_trajectory(self, b: dict, max_loop: int) -> list:
+        with GRAPH_LOCK:
+            return self._forward_trajectory(b, max_loop)
+
+    def _forward_trajectory(self, b: dict, max_loop: int) -> list:
         """Readouts after every pass, 1..max_loop: what an adaptive stopping rule looks at.
 
         The prelude and core run once in total; only the coda and heads repeat per readout,

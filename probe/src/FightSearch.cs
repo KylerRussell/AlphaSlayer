@@ -42,6 +42,17 @@ public static class FightSearch
     public static double Mass => double.TryParse(Probe.ArgValue("probe-search-mass"),
         System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m) ? m : 0.95;
     public static int Samples => Probe.ArgInt("probe-search-samples", 2);
+    /// <summary>--probe-search-boss-k / -boss-samples / -boss-mass (default: the general ones):
+    /// a bigger turn-search budget in boss fights from act index --probe-search-boss-min-act
+    /// (default 1 = act 2) on, where most runs are lost (act-2 bosses ~18%, Queen/Aeonglass 2-7%).</summary>
+    public static int BossMinAct => Probe.ArgInt("probe-search-boss-min-act", 1);
+    public static bool BossBudget(RunHarness h) =>
+        h.ActIndex >= BossMinAct && h.CurrentRoom is CombatRoom cr && cr.RoomType.ToString() == "Boss";
+    public static int KFor(RunHarness h) => BossBudget(h) ? Probe.ArgInt("probe-search-boss-k", K) : K;
+    public static int SamplesFor(RunHarness h) => BossBudget(h) ? Probe.ArgInt("probe-search-boss-samples", Samples) : Samples;
+    public static double MassFor(RunHarness h) => BossBudget(h) && double.TryParse(Probe.ArgValue("probe-search-boss-mass"),
+        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m) ? m : Mass;
+    public static long BossSearches;
     public static int RollCap => Probe.ArgInt("probe-search-roll-cap", 40);
     /// <summary>--probe-search-yield-every: game waits per real frame while searching (restores,
     /// replays, rollouts); live play keeps --probe-yield-every. The live-state check after each
@@ -102,7 +113,7 @@ public static class FightSearch
             ["ms"] = Math.Round(Ms), ["restore_ms"] = Math.Round(RestoreMs), ["load_ms"] = Math.Round(LoadMs), ["replay_choices"] = ReplayChoices,
             ["roll_ms"] = Math.Round(RollMs), ["eval_ms"] = Math.Round(EvalMs), ["prior_ms"] = Math.Round(PriorMs),
             ["roll_obs_ms"] = Math.Round(RollObsMs), ["roll_ask_ms"] = Math.Round(RollAskMs), ["roll_apply_ms"] = Math.Round(RollApplyMs),
-            ["rolls"] = Rolls, ["forced_rolls"] = ForcedRolls, ["roll_capped"] = RollCapped,
+            ["rolls"] = Rolls, ["forced_rolls"] = ForcedRolls, ["roll_capped"] = RollCapped, ["boss_searches"] = BossSearches,
         }));
     }
 }

@@ -30,9 +30,11 @@ from . import features as FT
 from . import search as S
 from .net import UnifiedNet, choose_loops, to_torch
 
+_CPU_GEN = torch.Generator().manual_seed(torch.initial_seed() % (2 ** 63))   # policy sampling (see policy)
+
 
 def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=False, search_tau=None,
-                graphs=None):
+                graphs=None, run_search=None):
     """``policy(kinds, obs, legal, idxs) -> actions``; every decision is passed to
     ``sink(idx, kind, obs, legal, act, logp, v, loop, p_fight, enc)`` (enc = its encoding).
 
@@ -40,13 +42,18 @@ def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=Fal
     not searched). A searched decision acts from the search policy pi' ~ pi exp(q / tau)
     (sampled, or its argmax when greedy), and the sink gets pi' as an 11th argument.
 
-    rolls=(obs, legal): fight-search rollout choices answered in the SAME forward (one network
+    rolls=(obs, legal[, kinds]): rollout choices (fight search; run search with kinds, default
+    "combat") answered in the SAME forward (one network
     pass per server step instead of two): always the argmax, never passed to the sink; the
     call then returns (actions, rollout actions). Only with a fixed loop count
     (``policy.takes_rolls``).
 
     graphs: a graphrun.GraphRunner (kept across calls): bf16 passes with a fixed loop count are
-    replayed from recorded graphs (one launch instead of ~420)."""
+    replayed from recorded graphs (one launch instead of ~420).
+
+    run_search: a runsearch.RunSearcher. A run decision (shop, card reward, route) that comes
+    with ``q`` acts ``run_search.pick(q, a)`` for the sampled a (the greedy one when greedy),
+    and the sink gets the searched policy ``run_search.target(q, pi)`` as its 11th argument."""
     ptime = ptime if ptime is not None else collections.defaultdict(float)
 
     def policy(kinds, obs, legal, idxs, qs=None, rolls=None):
@@ -55,12 +62,14 @@ def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=Fal
         n_live = len(kinds)
         rows = list(zip(kinds, obs, legal))
         if rolls:
-            rows += [("combat", o, l) for o, l in zip(*rolls)]
+            rk = rolls[2] if len(rolls) > 2 else ["combat"] * len(rolls[0])
+            rows += [(k_, o, l) for k_, o, l in zip(rk, rolls[0], rolls[1])]
         bnp = FT.encode_batch(rows, vocab, keep=encs)
         use_graph = graphs is not None and bf16 and loop_policy != "adaptive"
         b = None if use_graph else to_torch(bnp, dev)
         t_b = time.time()
-        net.eval()
+        if net.training:     # .eval() walks every submodule: ~0.8 ms a call
+            net.eval()
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
             if use_graph:
                 k = int(loop_policy)
@@ -89,7 +98,15 @@ def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=Fal
         lp_all = F.log_softmax(logits.float(), -1)
         # greedy: the top action (evaluation: removes the policy's sampling noise, so two
         # checkpoints on the same seeds differ only by what they learned)
-        a_t = lp_all.argmax(-1) if greedy else torch.multinomial(lp_all.exp(), 1).squeeze(1)
+        # Sampling draws its uniforms on the CPU (inverse CDF): torch.multinomial advances the
+        # shared CUDA generator, and a rollout thread capturing a CUDA graph at the same moment
+        # (RunPool RollWorkers) makes that raise "Offset increment outside graph capture" (M12)
+        if greedy:
+            a_t = lp_all.argmax(-1)
+        else:
+            u = torch.rand(lp_all.shape[0], 1, generator=_CPU_GEN).to(lp_all.device, non_blocking=True)
+            cdf = lp_all.exp().cumsum(-1)
+            a_t = (cdf < u * cdf[:, -1:]).sum(-1).clamp_(max=lp_all.shape[-1] - 1)
         if rolls and not greedy:
             a_t[n_live:] = lp_all[n_live:].argmax(-1)       # rollouts play the greedy policy
         lp_a = lp_all.gather(1, a_t.unsqueeze(1)).squeeze(1)
@@ -102,7 +119,14 @@ def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=Fal
         for j, kind in enumerate(kinds):
             act = min(int(a_np[j]), len(legal[j]) - 1)
             lp_j, target = float(lp_np[j]), None
-            if search_tau is not None and qs is not None and qs[j] is not None:
+            if run_search is not None and kind != "combat" and qs is not None and qs[j] is not None:
+                if lp_rows is None:
+                    lp_rows = lp_all.cpu().numpy()
+                target = run_search.target(qs[j], np.exp(lp_rows[j][:len(legal[j])]))
+                if target is not None:
+                    act = run_search.pick(qs[j], act)
+                    lp_j = float(lp_rows[j][act])
+            elif search_tau is not None and qs is not None and qs[j] is not None:
                 if lp_rows is None:
                     lp_rows = lp_all.cpu().numpy()
                 target = S.improved(lp_rows[j][:len(legal[j])], qs[j], search_tau)
@@ -123,7 +147,7 @@ def make_policy(net, vocab, dev, bf16, loop_policy, sink, ptime=None, greedy=Fal
 
     policy.ptime = ptime
     policy.takes_rolls = loop_policy != "adaptive"
-    policy.takes_q = search_tau is not None
+    policy.takes_q = search_tau is not None or run_search is not None
     return policy
 
 
@@ -158,6 +182,47 @@ def replay(runs, key, add, on_fight, on_terminal):
                 on_fight(key, ev[1])
             else:
                 on_terminal(key, ev[1])
+
+
+# ALPHASLAYER_PROF_GPU=1: time each rollout pass on the GPU (CUDA events; profiling only)
+PROF_GPU = os.environ.get("ALPHASLAYER_PROF_GPU") == "1"
+
+
+def make_greedy_actions(net, vocab, dev, bf16, loop_policy, graphs=None):
+    """(kinds, obs, legal) -> the policy's top action per decision, and nothing else: the
+    rollout path (run search), where make_policy's log-probs, values, fight-win estimates and
+    their four device->host copies are unused. One pass, one argmax, one copy."""
+
+    def act(kinds, obs, legal):
+        t0, c0 = time.perf_counter(), time.thread_time()
+        bnp = FT.encode_batch(list(zip(kinds, obs, legal)), vocab)
+        t1 = time.perf_counter()
+        if net.training:
+            net.eval()
+        e0 = e1 = None
+        if PROF_GPU:
+            e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+            if e0 is not None:
+                e0.record()
+            if graphs is not None and bf16 and loop_policy != "adaptive":
+                logits = graphs.run(bnp, loop=int(loop_policy), bf16=True)["logits"]
+            else:
+                logits = net(to_torch(bnp, dev), loop=1 if loop_policy == "adaptive" else int(loop_policy))["logits"]
+            if e1 is not None:
+                e1.record()
+            a = logits.float().argmax(-1).cpu().numpy()
+        act.prof["encode_s"] += t1 - t0
+        act.prof["net_s"] += time.perf_counter() - t1
+        act.prof["cpu_s"] += time.thread_time() - c0
+        if e0 is not None:
+            act.prof["gpu_s"] += e0.elapsed_time(e1) / 1000
+        act.prof["calls"] += 1
+        return [min(int(x), len(lg) - 1) for x, lg in zip(a, legal)]
+
+    act.prof = collections.Counter(encode_s=0.0, net_s=0.0, cpu_s=0.0, gpu_s=0.0, calls=0)
+
+    return act
 
 
 def load_net(path, dev):
