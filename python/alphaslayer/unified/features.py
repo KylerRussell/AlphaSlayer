@@ -62,7 +62,7 @@ F_CTX = 24
 F_CARD = 1 + KW_BITS + NV + 10
 F_ENT = 10 + N_INTENT
 F_ORB = 3
-F_RELIC = 3 + NV
+F_RELIC = 3 + NV + 2   # + RelicStatus Active / Disabled (appended so older weights stay aligned)
 F_POT = 3 + NV
 F_MAP = 7
 F_CAND = NV + KW_BITS + 12 + (POINT_TYPES + 1) + NV
@@ -189,8 +189,10 @@ def _ent_row(e: dict, side: int, player_hp: float):
 
 def _relic_row(r: dict):
     c = _i(r.get("counter"), -1)
+    status = _i(r.get("status"), 0)   # RelicStatus: 0 Normal, 1 Active, 2 Disabled
     return _i(r.get("relic_idx")), [symlog(max(c, 0)), float(c >= 0),
-                                    float(bool(r.get("melted")))] + _vals(r.get("vals"))
+                                    float(bool(r.get("melted")))] + _vals(r.get("vals")) + \
+        [float(status == 1), float(status == 2)]
 
 
 def _pot_row(p: dict, slot: int):
@@ -387,6 +389,10 @@ def encode_one(kind: str, obs: dict, legal: list, vocab: Vocab, trunc: dict) -> 
             # A prompt's options are not hand positions; the card becomes its own token.
             card_ref = add_card(a, LOC_PROMPT if combat else LOC_OFFER)
             card_i = _i(a.get("card_idx"))
+            # what an out-of-combat prompt is for ("rest:SMITH", "shop:remove_card",
+            # "event:<option key>"; none in combat): picking a card to upgrade and one to remove
+            # are opposite choices over the same options
+            tk = tok(a.get("purpose"))
         elif ak == "use_potion":
             pot_ref = pot_pos.get(_i(a.get("hand"), -1), -1)
             ent_ref = _i(a.get("target"), -1)
@@ -653,7 +659,7 @@ def _encoded(kind, obs, legal, vocab, trunc):
     d = obs.pop("__enc__", None) if isinstance(obs, dict) else None
     if d is None:
         return encode_one(kind, obs, legal, vocab, trunc)
-    if VERIFY_ENC and len(obs) > 0:
+    if VERIFY_ENC and len(obs) > 0 and not obs.get("__light__"):   # a light obs (SimServe leaves) has nothing to verify
         verify_enc(kind, obs, legal, vocab, d)
     for k, v in getattr(d, "trunc", {}).items():
         trunc[k] = trunc.get(k, 0) + v
@@ -682,10 +688,13 @@ def encode_batch(decisions, vocab: Vocab, trunc: dict | None = None, keep: list 
     for k in CAPS:
         trunc.setdefault(k, 0)
     decisions = list(decisions)
-    if (keep is None and decisions and not VERIFY_ENC
+    if (decisions and not VERIFY_ENC
             and all(isinstance(o, dict) and type(o.get("__enc__")) is LazyEnc for _, o, _ in decisions)):
-        # only the arrays are wanted (a rollout batch): read the bytes, never build the lists
-        return _batch_from_enc([base64.b64decode(o.pop("__enc__").b64) for _, o, _ in decisions], trunc)
+        # read the bytes directly via numpy, never building Python _Dec lists (5x faster, ~20x less RAM)
+        lazys = [o.pop("__enc__") for _, o, _ in decisions]
+        if keep is not None:
+            keep.extend(lazys)
+        return _batch_from_enc([base64.b64decode(le.b64) for le in lazys], trunc)
     ds = [_encoded(k, o, l, vocab, trunc) for k, o, l in decisions]
     if keep is not None:
         keep.extend(ds)

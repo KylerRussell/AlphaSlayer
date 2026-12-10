@@ -28,6 +28,22 @@ from dataclasses import dataclass
 from .env import DEFAULT_GAME
 from .vecenv import _Conn, accept_per_env, game_preexec, listen_per_env
 
+# The engine a RunPool plays runs in: "sim" (sim/simserve, the default training engine: the probe's runserve
+# protocol over the C# sim, >=20x faster) or "game" (the headless game with the probe: reference runs and evals).
+DEFAULT_ENGINE = os.environ.get("ALPHASLAYER_ENGINE", "sim")
+SIM_SERVE = os.environ.get("ALPHASLAYER_SIMSERVE") or os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "..", "sim", "simserve", "bin", "Release", "net9.0", "SimServe.dll"))
+# game flags SimServe takes: --probe-encode (the model inputs encoded in C#, the probe's Encoder.cs), fight search
+# (--probe-search*, turn mode), run search (--probe-run-search, rollout jobs, restarts) and the game's restore and
+# frame flags, which the sim does not need (--probe-fight-restore, --probe-search-yield-every/-frame-suspend)
+SIM_ARGS = {"--probe-encode", "--probe-fight-restore", "--probe-enc-only-rollouts", "--probe-light-legal",
+            "--probe-slim-live", "--probe-boss-saves", "--probe-fight-saves"}
+SIM_ARG_PREFIXES = ("--probe-search=", "--probe-search-", "--probe-run-search=")
+
+
+def sim_takes(arg: str) -> bool:
+    return arg in SIM_ARGS or arg.startswith(SIM_ARG_PREFIXES)
+
 
 @dataclass
 class RunResult:
@@ -509,6 +525,82 @@ class VecRunEnv:
 _NOLOCK = __import__("contextlib").nullcontext()
 
 
+class LeafValuer:
+    """Values finished run-search rollouts (RunSearcher.leaf_value: with a value model, one network
+    pass and its GPU sync per rollout) on a thread with its own CUDA stream. On the server loop
+    those passes held ~25% of its time (py-spy, 2026-10-29), and every message waited behind them.
+    The loop submits a rollout's report and keeps reading; the values come back through ready()
+    (a byte on a socketpair wakes the loop's select)."""
+
+    def __init__(self, rs, sel):
+        import queue as _queue
+        self.rs = rs
+        self.q = _queue.Queue()
+        self.done = collections.deque()
+        self.lock = threading.Lock()
+        self.idle = threading.Condition(self.lock)
+        self.pending = 0
+        self.error = None
+        self.r, self.w = socket.socketpair()
+        self.r.setblocking(False)
+        sel.register(self.r, selectors.EVENT_READ, "leafwake")
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="leafvaluer")
+        self.thread.start()
+
+    def submit(self, rid, report, alt: bool):
+        if self.error is not None:
+            raise RuntimeError("the leaf valuer failed") from self.error
+        with self.lock:
+            self.pending += 1
+        self.q.put((rid, report, alt))
+
+    def ready(self) -> list:
+        """Valued rollouts: (rid, report, values, alt values or None)."""
+        if self.error is not None:
+            raise RuntimeError("the leaf valuer failed") from self.error
+        try:
+            while self.r.recv(4096):
+                pass
+        except (BlockingIOError, InterruptedError):
+            pass
+        out = []
+        while self.done:
+            out.append(self.done.popleft())
+        return out
+
+    def drain(self):
+        """Blocks until every submitted rollout is valued, then drops the values: rollout ids
+        restart with each RunPool.run, so nothing may carry over into the next."""
+        with self.idle:
+            while self.pending and self.error is None:
+                self.idle.wait(0.5)
+        self.ready()
+
+    def _loop(self):
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.set_stream(torch.cuda.Stream())     # this thread's own stream
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            rid, rep, alt = item
+            try:
+                lv = self.rs.leaf_value(rep)
+                lv_alt = self.rs.leaf_value(rep, **self.rs.alt_leaf) if alt else None
+            except BaseException as e:            # surfaced on the server loop (submit / ready)
+                self.error = e
+                lv = lv_alt = None
+            self.done.append((rid, rep, lv, lv_alt))
+            with self.idle:
+                self.pending -= 1
+                self.idle.notify_all()
+            try:
+                self.w.send(b"x")
+            except OSError:
+                pass
+
+
 class RollWorkers:
     """Answers run-search rollout decisions on worker threads, one per action function in
     ``acts`` (each with its own GraphRunner and CUDA stream), so the server loop never waits on
@@ -568,6 +660,8 @@ class RollWorkers:
     def _loop(self, act):
         import torch
         if torch.cuda.is_available():
+            if getattr(act, "device", None) is not None:
+                torch.cuda.set_device(act.device)          # its net's GPU (train_unified --infer-device)
             torch.cuda.set_stream(torch.cuda.Stream())     # this thread's own stream
         while True:
             items = self.q.get()
@@ -655,6 +749,11 @@ class RunPool:
     # talking, so ENV_STALL_TIMEOUT never fires, and the live run parked on it waits for the
     # collect deadline (M13 it48: 43 min). Stopped as a stall.
     ROLL_MAX_S = float(os.environ.get("ALPHASLAYER_ROLL_MAX_S", "300"))
+    # The read loop below runs until a quiet select or a full live batch. With every live run
+    # parked on a search and a rollout still talking (its decisions go to the RollWorkers, never
+    # to pending), neither comes, so the deadline and stall checks after it never ran (v10 it8,
+    # 2026-10-26: a looping rollout held collection 4.1 h). Leave it after this long.
+    READ_MAX_S = float(os.environ.get("ALPHASLAYER_READ_MAX_S", "1.0"))
     # Crash evidence on disk (ALPHASLAYER_CRASH_DIR): each game writes a .NET perf map (JIT
     # address -> method), kept for crashed games only, and the first ALPHASLAYER_STALL_DUMPS
     # wedged games are dotnet-dumped (threads, stacks, async chains) before the kill.
@@ -666,8 +765,32 @@ class RunPool:
                  turn_cap=50, floor_cap=200, act_cap=0, quiet=True, batch_timeout=0.004,
                  out_dir="/tmp/alphaslayer_pool_", stall_dir="/tmp/alphaslayer_stalls",
                  recycle_runs=50, connect_timeout=120.0, max_job_retries=3, expect_sizes=None,
-                 nice=5, cpus=None, extra_args=()):
+                 nice=5, cpus=None, extra_args=(), engine=None):
         self.n = n_envs
+        self.engine = engine or DEFAULT_ENGINE
+        if self.engine not in ("sim", "game"):
+            raise ValueError(f"RunPool: unknown engine {self.engine!r}")
+        if self.engine == "sim":
+            other = [x for x in extra_args if not sim_takes(x)]
+            if other:
+                raise ValueError(f"RunPool: the sim engine does not support {other} (recorder and game-only "
+                                 "flags need engine='game')")
+            if not os.path.exists(SIM_SERVE):
+                raise FileNotFoundError(f"SimServe not built: {SIM_SERVE} (cd sim/simserve && dotnet build -c Release)")
+        # collect live runs' room-entry saves (self.saves, per run()): at most keep_saves of them
+        # (a uniform reservoir sample; each is a whole run save, ~0.1-0.3 MB) from act index >=
+        # keep_saves_min_act. 0 = off. Uncapped, search-everything kept thousands (OOM, 10-21).
+        self.keep_saves = 0
+        self.keep_saves_min_act = 0
+        # live runs' boss-fight entries (SimServe --probe-boss-saves: ctx with "boss_entry"), all of
+        # them, per run(): grouped boss-entry restarts resume from these (train_unified --boss-restarts)
+        self.keep_boss_saves = False
+        # live runs' fight entries (SimServe --probe-fight-saves: ctx with "fight_entry"), held until that fight ends and
+        # kept only if it was hard: lost, or cost >= keep_fight_saves_min_hp of max HP (train_unified --hard-restarts)
+        self.keep_fight_saves = False
+        self.keep_fight_saves_min_hp = 0.25
+        self._last_fe = {}          # slot -> (run, encounter, won) of its last fight_end
+        self.dup_fights = 0
         self.extra_args = list(extra_args)      # more probe flags, e.g. --probe-fight-restore
         # CPUs the games may run on (None = any). Keeping them off the trainer's cores keeps
         # its single policy thread from being descheduled by game threads.
@@ -706,6 +829,30 @@ class RunPool:
 
     def _launch(self, i):
         c = self._cfg
+        if self.engine == "sim":
+            args = ["dotnet", SIM_SERVE, f"--probe-port={self._srvs[i].getsockname()[1]}", "--probe-run-queue",
+                    f"--probe-ascension={c['ascension']}", f"--probe-turn-cap={c['turn_cap']}",
+                    f"--probe-floor-cap={c['floor_cap']}"]
+            if c["act_cap"]:
+                args.append(f"--probe-act-cap={c['act_cap']}")
+            args += self.extra_args
+            env = dict(os.environ, DOTNET_ROLL_FORWARD="Major", DOTNET_TieredPGO="1")
+            def pre_sim(n=self.nice, cpus=self.cpus):
+                game_preexec()
+                if n:
+                    os.nice(n)
+                if cpus:
+                    os.sched_setaffinity(0, cpus)
+            self.procs[i] = subprocess.Popen(
+                args, env=env, preexec_fn=pre_sim,
+                stdout=subprocess.DEVNULL if c["quiet"] else None,
+                stderr=subprocess.DEVNULL if c["quiet"] else None)
+            self.launches += 1
+            self.slot_runs[i] = 0
+            self.waiting[i] = False
+            self._awaiting[i] = time.time() + self.connect_timeout
+            self._sel.register(self._srvs[i], selectors.EVENT_READ, ("listen", i))
+            return
         args = [os.path.join(c["game_dir"], "SlayTheSpire2"), "--headless",
                 "--fixed-fps", str(c["fixed_fps"]),
                 "--probe=runserve", f"--probe-out={self._out_dir}{i}", "--probe-quit",
@@ -819,7 +966,7 @@ class RunPool:
     # ---- one batch of jobs ------------------------------------------------------------------
 
     def run(self, jobs, policy, on_fight=None, on_terminal=None, on_restart=None, deadline_s=None,
-            evaluate=None, search=None, run_search=None):
+            evaluate=None, search=None, run_search=None, fight_rolls_to_workers=False):
         """Plays every job once; returns the RunResults (in completion order). Results carry
         only the job's ``run`` id, so the ids must be unique to map a result back to its job.
 
@@ -870,6 +1017,21 @@ class RunPool:
             if torch.cuda.is_available():
                 # the workers' streams must see the weights the last update wrote on the main stream
                 torch.cuda.synchronize()
+            if getattr(rs, "sync_workers", None) is not None:
+                rs.sync_workers()                # their own copy on another GPU: refresh it
+        # finished rollouts valued off the server loop (LeafValuer) when the leaf is a model pass
+        valuer = None
+        if (rs is not None and not rs.verify and getattr(rs, "value_net", None) is not None
+                and os.environ.get("ALPHASLAYER_LEAF_THREAD") != "0"):
+            if getattr(self, "_lv", None) is None or self._lv.rs is not rs:
+                self._lv = LeafValuer(rs, self._sel)
+            valuer = self._lv
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()          # its stream must see the value model's last refit
+        # fight_rolls_to_workers: the fight search's rollout choices ("roll", greedy) go to the RollWorkers
+        # too, so the server loop's passes do not hold them (only when the workers play the live network)
+        roll_w = fight_rolls_to_workers and workers is not None
         rs_rng = random.Random(sum(j["run"] for j in jobs))     # which decisions are searched
         ids = [j["run"] for j in jobs]
         if len(set(ids)) != len(ids):
@@ -881,11 +1043,21 @@ class RunPool:
         self.fights: list[FightResult] = []
         self.lost: list[dict] = []
         self.timings: list[dict] = []          # live runs' probe "timing" (wall/wait/cpu/frames)
+        # live runs' room-entry saves (the run-search ctx on their decisions), one per room:
+        # real-run states a later restart job can resume from (train_unified --restarts)
+        self.saves: list[dict] = []
+        self.boss_saves: list[dict] = []
+        self.fight_saves: list[dict] = []
+        pending_fs: dict = {}            # slot -> its live run's current fight entry (until fight_end)
+        save_keys = set()
+        save_seen = 0
+        save_rng = random.Random(0)
         self.roll_timings: list[dict] = []     # the same for run-search rollouts
         it_stats = {"crashed": 0, "stalled": 0, "recycled": 0, "relaunched": 0}
         self.policy_s = 0.0
         self.leaf_evals = 0
         self.search_msgs = 0
+        self.restart_searched = 0      # live decisions with fight-search q in restart runs (--boss-restart-search)
         self.batches = 0
         self.steps = 0
         # where the server loop's time goes (seconds, message counts, answered batches)
@@ -916,7 +1088,14 @@ class RunPool:
                 self._last_seen[i] = time.time()
                 self._send(i, {"run": job["run"], "seed": job["seed"],
                                "character": job["character"],
-                               **({"search": bool(job["search"])} if "search" in job else {})})
+                               **({"search": bool(job["search"])} if "search" in job else {}),
+                               # fight search only (SimServe JobFightSearch): --boss-restart-search
+                               **({"fight_search": bool(job["fight_search"])} if "fight_search" in job else {}),
+                               # Act 1/2/3 boss search across 100% of runs (Stage D/E/I --search-boss-all + per-char taper)
+                               **({"boss_search": bool(job["boss_search"])} if "boss_search" in job else {}),
+                               **({"boss_min_act": int(job["boss_min_act"])} if "boss_min_act" in job else {}),
+                               # a restart: resumed from a real run's room-entry save (probe)
+                               **({"restart": job["restart"]} if job.get("restart") else {})})
 
         def fail(i, kind):
             """A slot's process died or wedged: drop its partial run, requeue, relaunch."""
@@ -957,12 +1136,13 @@ class RunPool:
         pending: list[tuple[_Conn, dict]] = []
         ids_ = itertools.count(1)
 
-        def start_task(conn, m):
+        def start_task(conn, m, plan=None):
             """Parks a live decision and queues the rollouts that value its options."""
             tid = next(ids_)
             live_job = inflight[conn.idx]
-            plan = ({"cands": [None], "worlds": 1, "boss_plays": 1, "teleport": False, "acts": 1,
-                     "unit": "play"} if rs.verify else rs.plan(m))
+            if plan is None:
+                plan = ({"cands": [None], "worlds": 1, "boss_plays": 1, "teleport": False, "acts": 1,
+                         "unit": "play"} if rs.verify else rs.plan(m))
             arms = plan.get("arms", [plan])
             tasks[tid] = {"conn": conn, "msg": m, "arms": arms, "left": 0, "rounds": [0] * len(arms),
                           "settled": [False] * len(arms), "ctx": m.pop("ctx"), "job": live_job,
@@ -980,7 +1160,8 @@ class RunPool:
             r = task["rounds"][arm]
             for w in range(plan["worlds"]):      # every option sees the same worlds
                 wi = r * plan["worlds"] + w
-                world = (tid * 7919 + wi * 104729) & 0x7FFFFFFF
+                world = (rs.cell_world(task, wi) if hasattr(rs, "cell_world")     # crn_eval: per cell
+                         else (tid * 7919 + wi * 104729) & 0x7FFFFFFF)
                 for c in plan["cands"]:
                     rid = 2_000_000_000 - next(ids_)
                     rq.append({"run": rid, "seed": live_job["seed"], "character": live_job["character"],
@@ -992,8 +1173,13 @@ class RunPool:
                                            "reseed": bool(plan.get("reseed", False)),
                                            "record_path": bool(plan.get("record_path", False)),
                                            "floors": int(plan.get("floors", 0)),
+                                           # planted-improvement benchmark (RunSearcher.plants)
+                                           **({"plant": plan["plant"]} if plan.get("plant") else {}),
                                            "expect_kind": m["kind"], "expect_n": len(m["legal"]),
-                                           "verify": bool(rs.verify)}})
+                                           "verify": bool(rs.verify),
+                                           # a restart's first room: re-roll as the live run did
+                                           **({"rewrite": int(ctx["rewrite"])} if ctx.get("rewrite") is not None
+                                              and not os.environ.get("ALPHASLAYER_TEST_NO_REWRITE") else {})}})
                     roll_of[rid] = (tid, arm, c, wi, plan["boss_plays"])
                     task["left"] += 1
             if r > 0:
@@ -1002,7 +1188,10 @@ class RunPool:
                 if self.waiting[j]:
                     give(j)
 
-        def finish_rollout(rid, report):
+        def plan_of_arm(task, arm):
+            return task["arms"][arm] if arm is not None and arm < len(task["arms"]) else {}
+
+        def finish_rollout(rid, report, lv=None, lv_alt=None):
             tid, arm, c, _w, plays = roll_of.pop(rid, (None,) * 5)
             task = tasks.get(tid)
             if task is None:
@@ -1012,7 +1201,8 @@ class RunPool:
                 self.rs_stats["rollouts_failed"] += 1
             elif not rs.verify:
                 report.setdefault("boss_plays_asked", plays)
-                lv = rs.leaf_value(report)
+                if lv is None:
+                    lv = rs.leaf_value(report)
                 task["vals"][(arm, c)].append((_w, lv))
                 if getattr(rs, "path_out", None) is not None and report.get("path"):
                     rs.write_path(report, lv, task["job"]["seed"], tid, c, _w)
@@ -1021,7 +1211,14 @@ class RunPool:
                 if getattr(rs, "alt_leaf", None) and rs.dump:
                     # the same rollout valued with other leaf settings (dumped: a paired test)
                     task.setdefault("vals0", collections.defaultdict(list))[(arm, c)].append(
-                        (_w, rs.leaf_value(report, **rs.alt_leaf)))
+                        (_w, lv_alt if lv_alt is not None else rs.leaf_value(report, **rs.alt_leaf)))
+                if getattr(rs, "compare_floors", False) and rs.dump:
+                    # ground-truth progress of the same rollout (bosses beaten + the horizon boss's
+                    # damage share): the verdict test (logs/verdict_an.py), dumped only
+                    task.setdefault("prog", collections.defaultdict(list))[(arm, c)].append(
+                        (_w, [rs.progress(report)]))
+                if report.get("planted") is not None and plan_of_arm(task, arm).get("plant"):
+                    task.setdefault("planted", []).append((arm, _w, report.get("planted")))   # delivery check
                 task.setdefault("reports", []).append(report)
                 task.setdefault("ends", []).append((arm, c, report.get("outcome"), report.get("floors"),
                                                     report.get("end_act"), report.get("bosses_passed"),
@@ -1063,6 +1260,7 @@ class RunPool:
             if self.waiting[i]:
                 give(i)
 
+        live_deadline = None
         while len(self.results) + len(self.lost) < target:
             if hard and time.time() > hard:
                 print(f"RunPool: deadline ({deadline_s:.0f}s) hit with {len(inflight)} run(s) "
@@ -1073,16 +1271,19 @@ class RunPool:
                     fail(i, "stalled")
                 self.timed_out = True
                 break
-            deadline = None
+            t_read = time.time()
             while True:
                 # the slots this batch waits on: rollout slots' decisions go to the RollWorkers
                 # (never pending), so counting them kept every live step in the full window
                 live = sum(1 for i in inflight if self.conns[i] is not None and i not in parked
                            and not (workers is not None and is_roll(inflight[i])))
+                has_search = any(m.get("t") in ("eval", "prior", "roll") for _, m in pending)
+                if has_search:
+                    break
                 if pending and len(pending) >= live:
                     break
-                remaining = self.batch_timeout if deadline is None else deadline - time.time()
-                if deadline is not None and remaining <= 0:
+                remaining = self.batch_timeout if live_deadline is None else live_deadline - time.time()
+                if pending and live_deadline is not None and remaining <= 0:
                     break
                 ts = time.perf_counter()
                 events = self._sel.select(timeout=max(0.0, remaining) if pending else 1.0)
@@ -1090,6 +1291,8 @@ class RunPool:
                 ts = time.perf_counter()
                 roll_now = []
                 for key, _ in events:
+                    if key.data == "leafwake":
+                        continue                      # valued rollouts: handled after this pass
                     if isinstance(key.data, tuple):
                         self._accept(key.data[1])
                         continue
@@ -1100,7 +1303,7 @@ class RunPool:
                     self._last_seen[i] = time.time()
                     for msg in conn.read_messages():
                         t = msg.get("t")
-                        if t in ("decision", "eval", "prior", "roll"):
+                        if t in ("decision", "eval", "prior", "prior_batch", "roll"):
                             if "enc" in msg:          # the probe encoded it (--probe-encode)
                                 # decoded only if read (a rollout batch reads the bytes directly);
                                 # .b64 is the wire form the RollWorkers' recorder keeps
@@ -1108,6 +1311,25 @@ class RunPool:
                                 if msg.get("obs") is None:
                                     msg["obs"] = {}
                                 msg["obs"]["__enc__"] = LazyEnc(msg.pop("enc"))
+                            if t == "eval":            # SimServe encodes fight-search leaves too
+                                for lf_ in msg.get("leaves") or ():
+                                    if "enc" in lf_:
+                                        from alphaslayer.unified.features import LazyEnc
+                                        if lf_.get("obs") is None:
+                                            lf_["obs"] = {}
+                                        lf_["obs"]["__enc__"] = LazyEnc(lf_.pop("enc"))
+                            elif t == "prior_batch":   # Stage U beam search batched priors
+                                for it_ in msg.get("items") or ():
+                                    if "enc" in it_:
+                                        from alphaslayer.unified.features import LazyEnc
+                                        if it_.get("obs") is None:
+                                            it_["obs"] = {}
+                                        it_["obs"]["__enc__"] = LazyEnc(it_.pop("enc"))
+                            if roll_w and t == "roll":
+                                msg["kind"] = "combat"
+                                roll_now.append((conn, msg))
+                                prof["roll_w_n"] += 1
+                                continue
                             if workers is not None and t == "decision" and is_roll(inflight.get(i)):
                                 # a rollout's decision goes to the RollWorkers as soon as it is
                                 # read: held for the live batch window (batch_timeout) it waited
@@ -1141,12 +1363,32 @@ class RunPool:
                                 if ro is not None:
                                     ro.update(outcome=msg.get("outcome"), floors=msg.get("floors"),
                                               end_act=msg.get("act"))
-                                finish_rollout(job_["run"], ro)
+                                if (valuer is not None and ro is not None and not ro.get("replay_error")
+                                        and job_["run"] in roll_of):
+                                    valuer.submit(job_["run"], ro, bool(getattr(rs, "alt_leaf", None) and rs.dump))
+                                else:
+                                    finish_rollout(job_["run"], ro)
                         elif t == "fight_end":
                             fr = FightResult(msg["won"], msg["outcome"], msg["room"],
                                              msg["encounter"], msg["turns"], msg["hp_start"],
                                              msg["hp_end"], msg["max_hp"], int(msg.get("act", -1)))
+                            # the probe reports a LOST searched fight (Elite/Boss) twice, the
+                            # second time with hp_start 0 (M13 harvest: 5363 of 5368 such records
+                            # repeat the loss just before): one fight, one result
+                            prev_fe = self._last_fe.get(i)
+                            self._last_fe[i] = (inflight.get(i, {}).get("run"), fr.encounter, fr.won)
+                            if (not fr.won and fr.hp_start == 0 and prev_fe is not None
+                                    and prev_fe == (inflight.get(i, {}).get("run"), fr.encounter, False)):
+                                self.dup_fights += 1
+                                continue
                             self.fights.append(fr)
+                            fs_ = pending_fs.pop(i, None)
+                            if fs_ is not None and fs_["run"] == inflight.get(i, {}).get("run"):
+                                lost_ = max(0.0, fr.hp_start - fr.hp_end) / max(1.0, float(fr.max_hp))
+                                if not fr.won or lost_ >= self.keep_fight_saves_min_hp:
+                                    # hardness: a loss counts 1, a won fight the share of max HP it cost
+                                    self.fight_saves.append(dict(fs_, hard=1.0 if not fr.won else lost_,
+                                                                 won=bool(fr.won), room=fr.room or fs_["room"]))
                             if on_fight is not None:
                                 on_fight(i, fr)
                         elif t == "terminal":
@@ -1181,11 +1423,18 @@ class RunPool:
                     workers.submit(roll_now)
                     with workers.lock:
                         self.rs_stats["rollout_decisions"] += len(roll_now)
+                if valuer is not None:
+                    for rid_, rep_, lv_, alt_ in valuer.ready():
+                        finish_rollout(rid_, rep_, lv=lv_, lv_alt=alt_)
                 prof["read_s"] += time.perf_counter() - ts
-                if pending and deadline is None:
-                    deadline = time.time() + self.batch_timeout
+                if pending and live_deadline is None and any(m.get("t") not in ("eval", "prior", "prior_batch", "roll") for _, m in pending):
+                    live_deadline = time.time() + self.batch_timeout
                 if not pending and not events:
                     break
+                if time.time() - t_read > self.READ_MAX_S:
+                    prof["read_cut"] += 1
+                    break
+                prof["read_max_s"] = max(prof["read_max_s"], time.time() - t_read)
             # wedged slots: a run in flight, nothing owed by us, silent too long; looping
             # rollouts: still talking long past any real rollout
             now = time.time()
@@ -1217,6 +1466,24 @@ class RunPool:
             if not pending:
                 continue
             rs_rolls = []        # run-search rollout decisions, answered in the live pass if possible
+            for c, m in pending:
+                ctx_ = m.get("ctx") if m.get("t") == "decision" else None
+                if not (ctx_ and (ctx_.get("boss_entry") or ctx_.get("fight_entry"))):
+                    continue
+                job_ = inflight.get(c.idx)
+                if self.keep_fight_saves and ctx_.get("fight_entry") and job_ is not None and not is_roll(job_):
+                    from alphaslayer.unified.ppo import act_of
+                    pending_fs[c.idx] = {"run": job_["run"], "character": job_["character"],
+                                         "act": act_of(m["kind"], m["obs"]), "save": ctx_["save"],
+                                         "encounter": (m.get("obs") or {}).get("encounter"),
+                                         "room": (m.get("obs") or {}).get("room_type")}
+                if self.keep_boss_saves and ctx_.get("boss_entry") and job_ is not None and not is_roll(job_):
+                    from alphaslayer.unified.ppo import act_of
+                    self.boss_saves.append({"run": job_["run"], "character": job_["character"],
+                                            "act": act_of(m["kind"], m["obs"]), "save": ctx_["save"],
+                                            "encounter": (m.get("obs") or {}).get("encounter")})
+                if rs is None or m["kind"] not in rs.kinds:
+                    m.pop("ctx")         # only a boss save: no run search on this decision
             if rs is not None:
                 keep, roll_dec = [], []
                 for c, m in pending:
@@ -1226,11 +1493,37 @@ class RunPool:
                             m["_pol"] = tasks[ro_[0]]["arms"][ro_[1]].get("policy", 0)
                         roll_dec.append((c, m))
                     elif m.get("t") == "decision" and "ctx" in m and c.idx in inflight:
+                        job_ = inflight[c.idx]
+                        sv = m["ctx"].get("save")
+                        if self.keep_saves and sv and (job_["run"], hash(sv)) not in save_keys:
+                            from alphaslayer.unified.ppo import act_of
+                            act_ = act_of(m["kind"], m["obs"])
+                            save_keys.add((job_["run"], hash(sv)))
+                            if act_ >= self.keep_saves_min_act:
+                                save_seen += 1
+                                ent = {"run": job_["run"], "character": job_["character"],
+                                       "restart_of": job_.get("restart_of"), "kind": m["kind"],
+                                       "act": act_, "save": sv}
+                                if len(self.saves) < self.keep_saves:
+                                    self.saves.append(ent)
+                                else:
+                                    j_ = save_rng.randrange(save_seen)
+                                    if j_ < self.keep_saves:
+                                        self.saves[j_] = ent
                         if not getattr(rs, "wants", lambda m_: True)(m):
                             m.pop("ctx")                 # outside the searched acts
                             keep.append((c, m))
-                        elif getattr(rs, "frac", 1.0) >= 1.0 or rs_rng.random() < rs.frac:
-                            start_task(c, m)
+                        elif (rs.frac_for(m) if hasattr(rs, "frac_for") else getattr(rs, "frac", 1.0)) >= 1.0 or (
+                                rs.cell_sampled(m, job_) if hasattr(rs, "cell_sampled")    # crn_eval: per cell
+                                else rs_rng.random() < (rs.frac_for(m) if hasattr(rs, "frac_for") else rs.frac)):
+                            plan_ = None if rs.verify else rs.plan(m)
+                            # every (arm, cand) pair is played out: crn_eval's plan is 2 arms of 1 cand each
+                            if plan_ is not None and sum(len(a_["cands"]) for a_ in plan_.get("arms", [plan_])) < 2:
+                                m.pop("ctx")     # one option left to play out (explore cands): nothing to compare
+                                self.rs_stats["one_cand"] += 1
+                                keep.append((c, m))
+                            else:
+                                start_task(c, m, plan_)
                         else:                    # not searched this time: an ordinary decision
                             m.pop("ctx")
                             self.rs_stats["skipped"] += 1
@@ -1261,12 +1554,14 @@ class RunPool:
                 with (workers.lock if workers is not None else _NOLOCK):
                     self.rs_stats["rollout_decisions"] += len(roll_dec)
                 if not pending:
+                    live_deadline = None
                     continue
             evals = [(c, m) for c, m in pending if m.get("t") == "eval"]
             priors = [(c, m) for c, m in pending if m.get("t") == "prior"]
+            prior_batches = [(c, m) for c, m in pending if m.get("t") == "prior_batch"]
             rolls = [(c, m) for c, m in pending if m.get("t") == "roll"]
-            pending = [(c, m) for c, m in pending if m.get("t") not in ("eval", "prior", "roll")]
-            if (priors or rolls) and search is None:
+            pending = [(c, m) for c, m in pending if m.get("t") not in ("eval", "prior", "prior_batch", "roll")]
+            if (priors or prior_batches or rolls) and search is None:
                 raise RuntimeError("a game asked for a search prior/rollout but run() got no search")
             if evals and evaluate is None:
                 raise RuntimeError("a game asked for leaf values (--probe-search) but run() got no evaluate")
@@ -1274,30 +1569,57 @@ class RunPool:
             prof["batches"] += 1
             # Every network pass costs about the same whatever its batch (~4 ms, launch bound),
             # so the server answers each step with as few passes as it can: leaf values and
-            # priors in one fp32 pass (search.eval_prior), rollout choices inside the live
-            # policy's pass (policy.takes_rolls). Rollouts wait on these round trips.
+            # priors (including batched beam prior_batch items) in one pass (search.eval_prior),
+            # rollout choices inside the live policy's pass (policy.takes_rolls).
             ts = time.perf_counter()
             flat = [leaf for _, m in evals for leaf in m["leaves"]]
-            fused_ep = (evals or priors) and getattr(search, "eval_prior", None) is not None
+            p_obs_all = [m["obs"] for _, m in priors]
+            p_leg_all = [m["legal"] for _, m in priors]
+            for _, m in prior_batches:
+                from alphaslayer.unified.features import LazyEnc
+                for it_ in m["items"]:
+                    o_ = it_["obs"]
+                    if "enc" in it_ and isinstance(o_, dict) and "__enc__" not in o_:
+                        o_ = dict(o_, __enc__=LazyEnc(it_["enc"]))
+                    p_obs_all.append(o_)
+                    p_leg_all.append(it_["legal"])
+            fused_ep = (evals or priors or prior_batches) and getattr(search, "eval_prior", None) is not None
             if fused_ep:
-                vals, pri = search.eval_prior(flat, [m["obs"] for _, m in priors], [m["legal"] for _, m in priors])
+                vals, pri = search.eval_prior(flat, p_obs_all, p_leg_all)
             else:
                 vals = evaluate(flat) if evals else []
-                pri = search.prior([m["obs"] for _, m in priors], [m["legal"] for _, m in priors]) if priors else []
+                pri = search.prior(p_obs_all, p_leg_all) if p_obs_all else []
             k = 0
             for conn, m in evals:
                 n = len(m["leaves"])
                 conn.send_json({"v": [float(v) for v in vals[k:k + n]]})
                 k += n
-            for (conn, _), o in zip(priors, pri):
-                conn.send_json({"p": [float(x) for x in o]})
-            if evals or priors:
+            pk = 0
+            for conn, _ in priors:
+                conn.send_json({"p": [float(x) for x in pri[pk]]})
+                pk += 1
+            for conn, m in prior_batches:
+                nb = len(m["items"])
+                conn.send_json({"ps": [[float(x) for x in pri[pk + j]] for j in range(nb)]})
+                pk += nb
+            if evals or priors or prior_batches:
                 self.leaf_evals += len(flat)
                 prof["eval_n"] += len(flat)
-                prof["prior_n"] += len(priors)
+                prof["prior_n"] += len(p_obs_all)
                 prof["eval_prior_s"] += time.perf_counter() - ts
                 prof["eval_prior_batches"] += 1
-            fused_roll = bool(rolls and pending and getattr(policy, "takes_rolls", False))
+            # Keep live decisions buffered until live_deadline (or all live slots ready) so
+            # frequent fight-search eval/prior/roll messages never fragment live batches into
+            # tiny 5-10 row forwards.
+            live_now = sum(1 for i in inflight if self.conns[i] is not None and i not in parked
+                           and not (workers is not None and is_roll(inflight[i])))
+            flush_live = bool(pending) and (
+                not (evals or priors or prior_batches or rolls)
+                or (live_deadline is not None and time.time() >= live_deadline)
+                or len(pending) >= live_now
+                or bool(rs_rolls)
+            )
+            fused_roll = bool(rolls and flush_live and getattr(policy, "takes_rolls", False))
             if rolls and not fused_roll:
                 ts = time.perf_counter()
                 out = search.roll([m["obs"] for _, m in rolls], [m["legal"] for _, m in rolls])
@@ -1309,7 +1631,7 @@ class RunPool:
             self.search_msgs += len(priors) + len(rolls)
             actions = []
             ts = time.perf_counter()
-            if pending:
+            if flush_live:
                 kinds = [m["kind"] for _, m in pending]
                 obs = [m["obs"] for _, m in pending]
                 legal = [m["legal"] for _, m in pending]
@@ -1317,6 +1639,11 @@ class RunPool:
                 kw = {}
                 if getattr(policy, "takes_q", False):
                     kw["qs"] = [m.get("q") for _, m in pending]
+                    self.restart_searched += sum(1 for c, m in pending if m.get("q") is not None and m["kind"] == "combat"
+                                                 and (inflight.get(c.idx) or {}).get("restart"))
+                    if getattr(policy, "takes_q_samples", False):
+                        # fight search: each valued choice's leaf values per world (SimServe "q_s")
+                        kw["q_samples"] = [m.get("q_s") for _, m in pending]
                 if fused_roll or rs_rolls:
                     # fight-search rollout choices ("roll") and run-search rollout decisions
                     # ride in this pass (rs_rolls is only set when there is one)
@@ -1335,13 +1662,17 @@ class RunPool:
             now = time.time()
             for i in range(self.n):
                 self._last_seen[i] = max(self._last_seen[i], now)
-            for (conn, _), a in zip(pending, actions):
-                conn.send_action(a)
-            self.steps += len(pending)
-            self.batches += 1
-            pending = []
+            if flush_live:
+                for (conn, _), a in zip(pending, actions):
+                    conn.send_action(a)
+                self.steps += len(pending)
+                self.batches += 1
+                pending = []
+                live_deadline = None
         if workers is not None:
             workers.drain()
+        if valuer is not None:
+            valuer.drain()
         if diag is not None:
             wprof = [dict(getattr(f, "prof", {})) for f in getattr(rs, "policy_workers", None) or []]
             with open(diag_path, "a") as f:

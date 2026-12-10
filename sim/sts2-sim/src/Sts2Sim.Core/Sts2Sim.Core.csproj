@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(HookListenerCacheDiagnostics)' == 'true'">
+    <DefineConstants>$(DefineConstants);HOOK_LISTENER_CACHE_DIAGNOSTICS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" Version="9.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sts2Sim.Core.Tests" />
+    <InternalsVisibleTo Include="SimFuzz" />
+    <InternalsVisibleTo Include="SimServe" />
+    <InternalsVisibleTo Include="Sts2Sim.Solver.Tests" />
+    <InternalsVisibleTo Include="SolverDiff" />
+  </ItemGroup>
+
+</Project>

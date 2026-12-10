@@ -73,6 +73,28 @@ public static class FightRestore
 
     public static double CaptureMs;
 
+    /// <summary>A room-entry save taken now, the engine's own way (RunManager.ToSave, what
+    /// RecordInitialState gets): for the run's FIRST room, entered during run setup before
+    /// capture is enabled, so its decisions (the starting ancient's relic) can be searched.
+    /// Null if the engine cannot save yet.</summary>
+    public static string CaptureNow()
+    {
+        if (!On) return null;
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            RoomSaveJson = JsonSerializationUtility.ToJson(RunManager.Instance.ToSave(null));
+            RoomSaves++;
+            CaptureMs += sw.Elapsed.TotalMilliseconds;
+            return RoomSaveJson;
+        }
+        catch (Exception e)
+        {
+            Probe.Log($"  first-room save failed: {e.Message}");
+            return null;
+        }
+    }
+
     private static bool SkipRecorder() => false;
 
     public static SerializableRun FreshSave() => Load(RoomSaveJson);

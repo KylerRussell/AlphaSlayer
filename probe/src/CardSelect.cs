@@ -23,6 +23,9 @@ public sealed class PendingSelection
     public List<CardModel> Chosen = new();
     public int Min, Max;
     public TaskCompletionSource<IEnumerable<CardModel>> Tcs;
+    /// <summary>A driver is answering it (RunRooms.DriveWithSelections): drivers nest (Neow's Bones offers its
+    /// relics from inside the Neow event), and a second answerer would pick from a stale option list.</summary>
+    public bool Claimed;
 
     public bool CanFinish => Chosen.Count >= Min;
     public bool MustFinish => Chosen.Count >= Max || Remaining.Count == 0;
@@ -89,6 +92,7 @@ public sealed class CardSelect : ICardSelector
         // it skip reserving a choice id and signalling the player-choice context, and the
         // local branch then runs against a half-initialised choice.
         _scope1 = MegaCrit.Sts2.Core.Commands.CardSelectCmd.PushSelector(sel, localOnly: false);
+        SelectMode.Install();
         Probe.Log("card selector installed (agent-driven)");
     }
 
@@ -127,6 +131,12 @@ public sealed class CardSelect : ICardSelector
         if (list.Count == 0)
             return Task.FromResult<IEnumerable<CardModel>>(Array.Empty<CardModel>());
 
+        // an unskippable choose-a-card screen: the selector is still handed min 0 (RealGame)
+        if (RealGame.ChooseACardNoSkip)
+        {
+            RealGame.ChooseACardNoSkip = false;
+            if (RealGame.On && minSelect == 0 && maxSelect == 1) minSelect = 1;
+        }
         var max = Math.Min(Math.Max(maxSelect, minSelect), list.Count);
         var min = Math.Min(minSelect, max);
 

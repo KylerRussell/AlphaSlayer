@@ -97,8 +97,13 @@ public static class Probe
         // NetCombatCardDb subscriptions): see LeakFixes.
         try { LeakFixes.Install(); }
         catch (Exception e) { Log($"leak fixes FAILED: {e}"); }
+        // TestMode branches that change game rules: the real game's rules (see RealGame)
+        try { RealGame.Install(); }
+        catch (Exception e) { Log($"real-game rules FAILED: {e}"); }
         try { StaleCombat.Install(); }
         catch (Exception e) { Log($"stale combat guard FAILED: {e}"); }
+        try { StaleModels.Install(); }
+        catch (Exception e) { Log($"stale model guard FAILED: {e}"); }
         try { CardDbDiag.Install(); }
         catch (Exception e) { Log($"card db diag FAILED: {e}"); }
         try { HeadlessQuiet.Install(); }
@@ -148,6 +153,21 @@ public static class Probe
             await NGame.Instance.GameStartupComplete;
             Log("GameStartupComplete.");
 
+            // Any other mod changes the game the probe reports as real. A Workshop mod missing from the headless
+            // settings loads by default (headless_home.sh disables the listed ones): EnchantLib did, 2026-10-26..28,
+            // and replaced Claws' Maul creation and ~30 hooks. Refuse to run unless explicitly allowed.
+            var others = MegaCrit.Sts2.Core.Modding.ModManager.GetLoadedMods()
+                .Select(m => m.manifest?.id ?? m.path).Where(id => id != "alphaslayer_probe").ToList();
+            Report["other_mods"] = others.ToArray();
+            if (others.Count > 0 && !HasFlag("probe-allow-mods"))
+            {
+                Log($"FATAL: other mods are loaded ({string.Join(", ", others)}); the game is not vanilla. " +
+                    "Disable them (headless_home.sh) or pass --probe-allow-mods.");
+                WriteReport();
+                NGame.Instance.GetTree().Quit(3);
+                return;
+            }
+
             Report["headless"] = DisplayServer.GetName()
                 .Equals("headless", StringComparison.OrdinalIgnoreCase);
             Report["godot_version"] = Engine.GetVersionInfo()["string"].AsString();
@@ -194,6 +214,31 @@ public static class Probe
             // Deck evaluation: play an ARBITRARY deck against a chosen room type.
             if (Phases.Contains("deckserve"))
                 await Guarded("deckserve", DeckServe.RunAsync);
+
+            if (Phases.Contains("tsdebug"))
+                await Guarded("tsdebug", TsDebug.RunAsync);
+
+            // the live vocabulary (id -> index tables the observations use), for the sim server
+            if (Phases.Contains("vocab"))
+            {
+                Vocab.Build();
+                Vocab.Dump(OutDir, Report.TryGetValue("game_version", out var gv) ? gv.ToString() : "unknown");
+            }
+
+            if (Phases.Contains("cardvars"))
+            {
+                Vocab.Build();
+                CardVarsDump.Run();
+            }
+
+            if (Phases.Contains("eventmeta"))
+            {
+                Vocab.Build();
+                EventMetaDump.Run();
+            }
+
+            if (Phases.Contains("clawsdebug"))
+                await Guarded("clawsdebug", ClawsDebug.RunAsync);
 
             if (Phases.Contains("runserve"))
                 await Guarded("runserve", RunServe.RunAsync);

@@ -258,6 +258,12 @@ public static class Episodes
 
     private static CombatState LiveState() => CombatManager.Instance.DebugOnlyGetState();
 
+    /// <summary>No hittable enemy left: the fight is won. Except that an enemy can be unhittable without the
+    /// fight being over - the Test Subject (act-3 boss) dies twice and revives (AdaptablePower: not hittable
+    /// while reviving, ShouldStopCombatFromEnding), and calling that a win ended the fight at its first form.
+    /// --probe-real-rules waits for the game's own end of combat instead.</summary>
+    private static bool EnemiesCleared() => !RealGame.On || CombatHarness.Finished();
+
     private static async Task<string> WaitForDecision(Player player)
     {
         var budget = Probe.ArgInt("probe-turn-timeout-ms", 5000);
@@ -272,7 +278,7 @@ public static class Episodes
             var st = LiveState();
             if (st == null) return "combat_ended";
             if (player.Creature.IsDead) return "player_dead";
-            if (!st.HittableEnemies.Any()) return "enemies_cleared";
+            if (!st.HittableEnemies.Any() && EnemiesCleared()) return "enemies_cleared";
             if (CombatHarness.Finished()) return player.Creature.IsDead ? "player_dead" : "enemies_cleared";
 
             var pcs = player.PlayerCombatState;
@@ -280,7 +286,12 @@ public static class Episodes
             // (to the exhaust or discard) that 1 ms polling never caught: not a decision yet.
             if (pcs != null && pcs.Phase == PlayerTurnPhase.Play && st.CurrentSide == CombatSide.Player
                 && !(CombatHarness.FrameSuspend && !Settled(pcs)))
-                return null;
+            {
+                // the end-of-turn flow (or a combat end) is already cancelling this player's
+                // actions: a play offered now would be rejected (QueueGuard)
+                if (!QueueGuard.Rejecting(player.NetId)) return null;
+                QueueGuard.HeldDecisions++;
+            }
             await CombatHarness.Suspend();
         }
         return "decision_timeout";
@@ -298,6 +309,12 @@ public static class Episodes
     {
         if (CardSelect.Pending != null) return;
         CardSelect.ClearRaised();
+        // an action the queue rejected at enqueue leaves BecameEmpty() pending forever (QueueGuard)
+        if (QueueGuard.IdleButPending())
+        {
+            if (++QueueGuard.Rejected <= 5) Probe.Log($"queue guard: action rejected at enqueue; {QueueGuard.Describe()}");
+            return;
+        }
         await Task.WhenAny(RunManager().ActionQueueSet.BecameEmpty(), CardSelect.Raised);
 
         // Optional quiesce (--probe-quiesce). BecameEmpty() can complete while a continuation
@@ -332,7 +349,7 @@ public static class Episodes
             var st = LiveState();
             if (st == null) return "combat_ended";
             if (player.Creature.IsDead) return "player_dead";
-            if (!st.HittableEnemies.Any()) return "enemies_cleared";
+            if (!st.HittableEnemies.Any() && EnemiesCleared()) return "enemies_cleared";
             var pcs = player.PlayerCombatState;
             if (pcs != null && pcs.TurnNumber >= minTurn) return null;
             await CombatHarness.Suspend();

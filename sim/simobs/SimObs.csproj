@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RollForward>LatestMajor</RollForward>
+    <NoWarn>CS1998;CS8602;CS8604</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../sts2-sim/src/Sts2Sim.Core/Sts2Sim.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="data/**" CopyToOutputDirectory="PreserveNewest" LinkBase="data" />
+  </ItemGroup>
+</Project>

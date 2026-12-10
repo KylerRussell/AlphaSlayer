@@ -30,7 +30,7 @@ public static class Encoder
     private const int NV = 14, KW = 8, NIntent = 16, PointTypes = 9;
     private const int CapCards = 160, CapEnts = 12, CapPpow = 24, CapEpow = 10, CapOrbs = 10,
                       CapRelics = 40, CapPots = 10, CapMap = 80, CapCand = 160, CapClist = 8;
-    private const int FCtx = 24, FCard = 1 + KW + NV + 10, FEnt = 10 + NIntent, FRelic = 3 + NV,
+    private const int FCtx = 24, FCard = 1 + KW + NV + 10, FEnt = 10 + NIntent, FRelic = 3 + NV + 2,
                       FPot = 3 + NV, FMap = 7, FCand = NV + KW + 12 + (PointTypes + 1) + NV;
     private static readonly string[] Characters = { "IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT" };
     private static readonly string[] DKinds =
@@ -363,9 +363,10 @@ public static class Encoder
         {
             if (N(r) is not IDictionary<string, object>) continue;
             var c = I(G(r, "counter"), -1);
+            var status = I(G(r, "status"), 0);   // RelicStatus: 0 Normal, 1 Active, 2 Disabled
             d.RelicIds.Add(I(G(r, "relic_idx")));
             d.RelicF.Add(new[] { Symlog((double)Math.Max(c, 0)), c >= 0 ? 1.0 : 0.0, Truthy(G(r, "melted")) ? 1.0 : 0.0 }
-                         .Concat(Vals(G(r, "vals"))).ToArray());
+                         .Concat(Vals(G(r, "vals"))).Concat(new[] { status == 1 ? 1.0 : 0.0, status == 2 ? 1.0 : 0.0 }).ToArray());
         }
         var potPos = new Dictionary<long, long>();
         var pk = 0;
@@ -415,6 +416,7 @@ public static class Encoder
                     break;
                 case "select_card":
                     cardRef = AddCard(a, combat ? LocPrompt : LocOffer); cardI = I(G(a, "card_idx"));
+                    tk = Tok(G(a, "purpose"));       // what the prompt is for (none in combat)
                     break;
                 case "use_potion":
                     potRef = potPos.TryGetValue(I(G(a, "hand"), -1), out var pp) ? pp : -1;

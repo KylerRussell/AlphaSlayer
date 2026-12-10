@@ -48,6 +48,8 @@ public static class RunSearch
         public string Restore;
         public int[] Forced;
         public int World;
+        /// <summary>Re-roll the hidden future with this world right after the restore (a restart's first room).</summary>
+        public int? Rewrite;
         public int BossPlays;
         /// <summary>Exactness check: replay "forced" (the log alone), send the decision it
         /// lands on WITHOUT re-rolling anything, and stop. The server compares it with the live
@@ -134,8 +136,14 @@ public static class RunSearch
     public static void StartWorld(RunState rs)
     {
         WorldStarted = true;
+        RewriteFuture(rs, Job.World);
+    }
+
+    /// <summary>StartWorld's re-roll for any world seed: also a restart job's fresh future
+    /// (RunServe: a live run resumed from a real run's room-entry save).</summary>
+    public static void RewriteFuture(RunState rs, int w)
+    {
         if (rs == null) return;
-        var w = Job.World;
         SeedRngs(rs, w, 0);
         var shuffle = new Random(unchecked((int)Mix(w, 300)));
         foreach (var act in rs.Acts)
@@ -148,7 +156,10 @@ public static class RunSearch
         }
     }
 
-    /// <summary>Every run and player RNG from (world, salt); salt 0 is the world start.</summary>
+    /// <summary>Every run and player RNG from (world, salt); salt 0 is the world start. The game hands some streams
+    /// to objects that keep them (card rarity and potion drop odds: the player's Rewards stream; ? room odds:
+    /// UnknownMapPoint; the treasure relic synchronizer: TreasureRoomRelics): they are given the new streams too, or
+    /// those rolls would go on with the real ones (a search would see the real future; sim/simserve re-rolls them).</summary>
     private static void SeedRngs(RunState rs, int w, int salt)
     {
         var i = 0;
@@ -160,7 +171,16 @@ public static class RunSearch
             if (rngs == null) continue;
             foreach (var t in rngs.Keys.ToList())
                 rngs[t] = new Rng(Mix(w, 200 + (int)t + salt));
+            if (p.PlayerOdds != null)
+            {
+                Traverse.Create(p.PlayerOdds.CardRarity).Field("_rng").SetValue(p.PlayerRng.Rewards);
+                Traverse.Create(p.PlayerOdds.PotionReward).Field("_rng").SetValue(p.PlayerRng.Rewards);
+            }
         }
+        if (rs.Odds?.UnknownMapPoint != null)
+            Traverse.Create(rs.Odds.UnknownMapPoint).Field("_rng").SetValue(rs.Rng.UnknownMapPoint);
+        var sync = RunManager.Instance?.TreasureRoomRelicSynchronizer;
+        if (sync != null) Traverse.Create(sync).Field("_rng").SetValue(rs.Rng.TreasureRoomRelics);
     }
 
     /// <summary>Spec.Reseed: the RNGs for the room about to be entered on this floor.</summary>

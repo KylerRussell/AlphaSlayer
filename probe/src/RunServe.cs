@@ -126,21 +126,44 @@ public static class RunServe
             var h = new RunHarness();
             _runLog.Clear();
             _roomSave = null;
+            _roomRewrite = null;
             _forced = null;
+            var restart = _restartSave;
+            _restartSave = null;
             if (RunSearch.Active)
             {
                 // a rollout: the run as it was at a room entry, then the forced answers
                 await h.StartFromSaveAsync(FightRestore.Load(RunSearch.Job.Restore));
+                // a decision in a restart's first room: the live run re-rolled its hidden future
+                // right after loading that save, so the rollout must too before replaying
+                if (RunSearch.Job.Rewrite is int rw0) RunSearch.RewriteFuture(h.RunState, rw0);
                 _forced = new Queue<int>(RunSearch.Job.Forced);
             }
-            else await h.StartRunAsync(runSeed, ascension, runChar);
+            else if (restart != null)
+            {
+                // a restart: a LIVE run resumed from a real run's room-entry save, with a fresh
+                // hidden future (RNGs and the unvisited encounter/event queues re-rolled from
+                // the world seed); played and learned from like any run
+                await h.StartFromSaveAsync(FightRestore.Load(restart));
+                RunSearch.RewriteFuture(h.RunState, _restartWorld);
+                _roomSave = restart;
+                _roomRewrite = _restartWorld;
+            }
+            else
+            {
+                await h.StartRunAsync(runSeed, ascension, runChar);
+                // with Neow, the run starts inside the starting ancient's room (its entry save was
+                // captured on entry); without, on the act-1 map: save it now, so the first travel
+                // can be searched like any other decision
+                _roomSave = h.StartedInRoom ? FightRestore.RoomSaveJson : FightRestore.CaptureNow();
+            }
             h.ActCap = Probe.ArgInt("probe-act-cap", int.MaxValue);
             CardSelect.Install();
             RunRewards.Install();
             CrystalSphere.Install();
             InstallPolicyHooks(h);
 
-            var res = await PlayRunAsync(h, turnCap, floorCap, resumeInRoom: RunSearch.Active);
+            var res = await PlayRunAsync(h, turnCap, floorCap, resumeInRoom: RunSearch.Active || restart != null || (restart == null && !RunSearch.Active && h.StartedInRoom));
             outcomes[res.outcome] = outcomes.GetValueOrDefault(res.outcome) + 1;
 
             await Send(new Dictionary<string, object>
@@ -272,6 +295,7 @@ public static class RunServe
             // the room just entered: its entry save (captured inside TravelAsync) and, from
             // here, its decisions
             _roomSave = FightRestore.RoomSaveJson;
+            _roomRewrite = null;
             _runLog.Clear();
           }
           inRoom = false;
@@ -283,6 +307,7 @@ public static class RunServe
                 if (before == null) break;
                 var r = await HandleRoomAsync(h, before, turnCap);
                 if (r == "policy_disconnected") { outcome = r; break; }
+                if (r == "fight_unfinished") { fights++; outcome = r; break; }
                 if (r == "fight_won") { fights++; fightWins++; }
                 else if (r == "fight_lost") fights++;
                 if (r == "rollout_done") { outcome = r; break; }
@@ -297,6 +322,8 @@ public static class RunServe
 
     private static async Task<string> HandleRoomAsync(RunHarness h, AbstractRoom room, int turnCap)
     {
+        _selPurpose = null;      // a card prompt's purpose never carries over from another room
+        SelectMode.Clear();
         // Out-of-combat potions are offered as an ordinary decision, so the run policy can
         // spend a healing potion at a campfire the same way it spends gold at a shop.
         if (room is not CombatRoom) { if (await OfferOutOfCombatPotionAsync(h) == "policy_disconnected") return "policy_disconnected"; }
@@ -372,7 +399,10 @@ public static class RunServe
         // single card is played. This is the split the design calls for - holding a potion for
         // the act boss is a run-level judgement the combat policy cannot make, because it only
         // ever sees one fight.
-        if (h.Player.Potions.Any())
+        // Asked at the fight's first decision: until then combat-start effects are still resolving (Petrified
+        // Toad's potion arrives mid-animation), so an earlier snapshot would depend on timing.
+        var firstReady = await Episodes.WaitForDecisionPublic(h.Player) == null;
+        if (firstReady && h.Player.Potions.Any())
         {
             var gate = await Decide("potion_gate", GateObs(h, cr), new object[]
             {
@@ -491,6 +521,9 @@ public static class RunServe
             try { await RunRooms.ResumeParentRoomAsync(); }
             catch (Exception e) { Probe.Log($"  resume: {e.Message}"); }
         }
+        // --probe-real-rules: a fight that stopped without a winner (turn cap / timeout, player alive) ends the
+        // run; the run loop went on and could log the run complete after an unfinished final boss
+        if (!won && !h.PlayerDead && RealGame.On) return "fight_unfinished";
         return won ? "fight_won" : "fight_lost";
     }
 
@@ -517,7 +550,8 @@ public static class RunServe
                 FightSearch.MockCombatRngs(h.RunState, seed);
             }
             var gate = -1;
-            if (h.Player.Potions.Any())
+            // at the fight's first decision, as FightAsync
+            if (await Episodes.WaitForDecisionPublic(h.Player) == null && h.Player.Potions.Any())
             {
                 var room = h.CurrentRoom as CombatRoom ?? cr;
                 gate = await Decide("potion_gate", GateObs(h, room), new object[]
@@ -573,13 +607,20 @@ public static class RunServe
             var pend = CardSelect.Pending;
             if (choice.Kind == "select_done") pend?.Finish(); else pend?.Pick(choice.Card);
             CardSelect.ClearRaised();
+            // --probe-real-rules: let the card that raised the prompt finish (it is still on the play
+            // pile, its draw/discard/exhaust not done) before the next observation, as after a play
+            if (RealGame.On && (pend == null || CardSelect.Pending != pend))
+            {
+                await WaitAppliedAsync(h, $"select {choice.Card?.Id.Entry}");
+                return (null, false);
+            }
             await CombatHarness.Suspend();
             return (null, false);
         }
         if (choice.Kind == "use_potion")
         {
             choice.Potion.EnqueueManualUse(choice.Target);
-            await Episodes.WaitForQueueOrSelectionPublic();
+            await WaitAppliedAsync(h, $"potion {choice.Potion?.Id.Entry}");
             return (null, false);
         }
         if (choice.Kind == "end_turn")
@@ -590,8 +631,33 @@ public static class RunServe
         }
         RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(
             new PlayCardAction(choice.Card, choice.Target));
-        await Episodes.WaitForQueueOrSelectionPublic();
+        await WaitAppliedAsync(h, $"card {choice.Card?.Id.Entry}");
         return (null, false);
+    }
+
+    /// <summary>Waits for an applied card/potion to settle (or raise a selection). A wait past
+    /// --probe-slow-apply-ms (default 15 s) is logged once with the action state: the full game
+    /// (--probe-unlocks=all) wedged ~6 rollout games per iteration here (2026-10-21), and the
+    /// stall dumps only show this await, not what it waits on.</summary>
+    private static async Task WaitAppliedAsync(RunHarness h, string what)
+    {
+        var t = Episodes.WaitForQueueOrSelectionPublic();
+        var ms = Probe.ArgInt("probe-slow-apply-ms", 15000);
+        if (ms > 0 && await Task.WhenAny(t, Task.Delay(ms)) != t)
+        {
+            string st;
+            try
+            {
+                var ex = RunManager.Instance.ActionExecutor.CurrentlyRunningAction;
+                st = $"running {ex?.GetType().Name ?? "none"} ({ex}), queue paused {RunManager.Instance.ActionQueueSet.ActionQueueIsPaused(h.Player.NetId)}, "
+                     + $"select pending {CardSelect.Pending != null}, play pile {h.Player.PlayerCombatState?.PlayPile.Cards.Count}, "
+                     + $"hand [{string.Join(",", h.Player.PlayerCombatState?.Hand.Cards.Select(c => c.Id.Entry) ?? Array.Empty<string>())}], "
+                     + $"run {RunSearch.Active}; {QueueGuard.Describe()}";
+            }
+            catch (Exception e) { st = "state: " + e.Message; }
+            Probe.Log($"  SLOW APPLY >{ms} ms: {what} ({h.Player.Character.Id.Entry}); {st}");
+        }
+        await t;
     }
 
     /// <summary>Restore to the room-entry save and re-apply the fight's choices; null = landed
@@ -632,6 +698,7 @@ public static class RunServe
         var nCand = Math.Min(nLegal, FightSearch.MaxCands);
         if (nCand < 2) return (null, null);
         var leaves = new List<object>();
+        var leafBoss = h.CurrentRoom is CombatRoom lbr && lbr.RoomType.ToString() == "Boss";
         for (var c = 0; c < nCand; c++)
         {
             var err = await RestoreReplayAsync(h, saveJson, gateChoice, log, log.Count);
@@ -649,6 +716,8 @@ public static class RunServe
             var leaf = new Dictionary<string, object>
             {
                 ["act"] = h.ActIndex, ["hp"] = h.Player.Creature.CurrentHp, ["max_hp"] = h.Player.Creature.MaxHp,
+                // held potions (vocab ids): the search prices potions kept, also on won leaves
+                ["potions"] = h.Player.Potions.Select(p => Vocab.Get(Vocab.Potions, p.Id.Entry)).ToArray(), ["boss"] = leafBoss,
             };
             if (o == null)
             {
@@ -715,6 +784,7 @@ public static class RunServe
         int kMax = FightSearch.KFor(h);
         double massMax = FightSearch.MassFor(h);
         if (FightSearch.BossBudget(h)) FightSearch.BossSearches++;
+        if (FightSearch.Boss3Budget(h)) FightSearch.Boss3Searches++;
         foreach (var i in order)
         {
             if (cands.Count >= Math.Max(2, kMax) || (cands.Count >= 2 && mass >= massMax)) break;
@@ -723,6 +793,7 @@ public static class RunServe
         }
         var S = Math.Max(1, FightSearch.SamplesFor(h));
         var leaves = new List<object>();
+        var leafBoss = h.CurrentRoom is CombatRoom lbr && lbr.RoomType.ToString() == "Boss";
         var failed = false;
         foreach (var c in cands)
         {
@@ -779,6 +850,8 @@ public static class RunServe
                 var leaf = new Dictionary<string, object>
                 {
                     ["act"] = h.ActIndex, ["hp"] = h.Player.Creature.CurrentHp, ["max_hp"] = h.Player.Creature.MaxHp,
+                    // held potions (vocab ids): the search prices potions kept, also on won leaves
+                    ["potions"] = h.Player.Potions.Select(p => Vocab.Get(Vocab.Potions, p.Id.Entry)).ToArray(), ["boss"] = leafBoss,
                 };
                 if (o == null)
                 {
@@ -1025,6 +1098,7 @@ public static class RunServe
                 .ToArray();
             var i = await Decide("rest", h.PlayerObs(), acts, acts.Length);
             if (i < 0 || i >= usable.Count) return -1;
+            _selPurpose = $"rest:{usable[i].OptionId}";      // e.g. SMITH: the card prompt upgrades
             return usable[i].Index;
         };
 
@@ -1036,7 +1110,9 @@ public static class RunServe
             var i = await Decide("event", h.PlayerObs(),
                                  choosable.Select(o => (object)o.ToDict()).ToArray(), choosable.Count);
             if (i < 0) return -1;
-            return choosable[Math.Clamp(i, 0, choosable.Count - 1)].Index;
+            var ci = choosable[Math.Clamp(i, 0, choosable.Count - 1)];
+            _selPurpose = $"event:{ci.TextKey}";          // transform / enchant / upgrade / remove ...
+            return ci.Index;
         };
 
     private static Func<Player, IReadOnlyList<ShopOption>, Task<int>> ShopChooser(RunHarness h) =>
@@ -1049,6 +1125,7 @@ public static class RunServe
                 .ToArray();
             var i = await Decide("shop", h.PlayerObs(), acts, acts.Length);
             if (i < 0 || i >= can.Count) return -1;   // last index (or a bad reply) = leave
+            _selPurpose = $"shop:{can[i].Kind}";            // remove_card: the card prompt removes
             return can[i].Index;
         };
 
@@ -1060,20 +1137,45 @@ public static class RunServe
     private static Func<PendingSelection, Task> SelectionAnswer(RunHarness h) =>
         async pending =>
         {
+            try { await AnswerSelectionAsync(h, pending); }
+            finally
+            {
+                // also when the prompt finished itself (a one-card pick): a leftover enchant mode would preview its
+                // enchantment on the next prompt's options (Punch Dagger's Momentum on a shop removal)
+                _selPurpose = null;
+                SelectMode.Clear();
+            }
+        };
+
+    private static async Task AnswerSelectionAsync(RunHarness h, PendingSelection pending)
+    {
             while (pending.Remaining.Count > 0 && !pending.MustFinish)
             {
                 var rem = pending.Remaining;
-                var acts = rem.Select((c, i) => (object)new Dictionary<string, object>
+                // what the prompt is for (the choice that raised it: rest SMITH, a shop removal,
+                // an event's option), so "which card" can differ between upgrading and removing;
+                // a SMITH prompt shows each card AS UPGRADED (the deck view keeps the current
+                // one), so what an upgrade adds to each card is in the input
+                // the mode the deck command noted (SelectMode) when there is one, else the choice
+                // that raised the prompt
+                var purpose = SelectMode.Mode ?? _selPurpose ?? "";
+                var upgrading = SelectMode.Mode == "upgrade"
+                                || (SelectMode.Mode == null && purpose.Contains("SMITH", StringComparison.OrdinalIgnoreCase));
+                var enchanting = SelectMode.Enchantment != null;
+                var acts = rem.Select((c, i) =>
                 {
-                    ["kind"] = "select_card", ["index"] = i, ["id"] = c.Id.Entry,
-                    ["card_idx"] = Vocab.Get(Vocab.Cards, c.Id.Entry),
-                    ["upgrade"] = c.CurrentUpgradeLevel,
-                    ["kw"] = Obs.Keywords(c),
-                    ["vals"] = Obs.CardValues(c, null),
+                    var shown = upgrading ? UpgradedPreview(c)
+                              : enchanting ? EnchantedPreview(c, SelectMode.Enchantment, SelectMode.EnchantAmount) : c;
+                    var d = Obs.CardInfo(shown);
+                    d["kind"] = "select_card"; d["index"] = i; d["id"] = c.Id.Entry;
+                    d["card_idx"] = Vocab.Get(Vocab.Cards, c.Id.Entry);
+                    d["upgrade"] = shown.CurrentUpgradeLevel;
+                    d["purpose"] = purpose;
+                    return (object)d;
                 }).ToList();
                 var canFinish = pending.CanFinish;
                 if (canFinish)
-                    acts.Add(new Dictionary<string, object> { ["kind"] = "select_done", ["index"] = -1, ["id"] = "" });
+                    acts.Add(new Dictionary<string, object> { ["kind"] = "select_done", ["index"] = -1, ["id"] = "", ["purpose"] = purpose });
 
                 var i2 = await Decide("card_select", h.PlayerObs(), acts.ToArray(), acts.Count);
                 if (i2 < 0) { pending.Finish(); return; }
@@ -1082,7 +1184,55 @@ public static class RunServe
                 if (CardSelect.Pending != pending) return;   // Pick() auto-finished it
             }
             if (CardSelect.Pending == pending) pending.Finish();
-        };
+    }
+
+    /// <summary>The card prompt's purpose: set by the choice that raises it (rest / shop / event
+    /// choosers), cleared when the prompt is answered.</summary>
+    private static string _selPurpose;
+
+    /// <summary>The card as an upgrade would leave it, as the game's own upgrade preview builds
+    /// it (NUpgradePreview: clone + UpgradeInternal), but NOT registered in the run state
+    /// (RunState.CloneCard would add it). The card itself if it cannot be upgraded.</summary>
+    private static CardModel UpgradedPreview(CardModel c)
+    {
+        try
+        {
+            if (!c.IsUpgradable) return c;
+            var u = (CardModel)c.ClonePreservingMutability();
+            u.UpgradeInternal();
+            return u;
+        }
+        catch (Exception e)
+        {
+            if (_previewFailures++ < 5) Probe.Log($"  upgrade preview failed ({c.Id.Entry}): {e.Message}");
+            return c;
+        }
+    }
+    private static int _previewFailures;
+
+    /// <summary>The card as the enchantment would leave it (CardCmd.Enchant: EnchantInternal +
+    /// ModifyCard, or a bigger amount of the same enchantment), on an unregistered clone.</summary>
+    private static CardModel EnchantedPreview(CardModel c, EnchantmentModel ench, int amount)
+    {
+        try
+        {
+            if (!ench.CanEnchant(c)) return c;
+            var u = (CardModel)c.ClonePreservingMutability();
+            if (u.Enchantment == null)
+            {
+                var e = ench.ToMutable();
+                u.EnchantInternal(e, amount);
+                e.ModifyCard();
+            }
+            else if (u.Enchantment.GetType() == ench.GetType()) u.Enchantment.Amount += amount;
+            return u;
+        }
+        catch (Exception e)
+        {
+            if (_previewFailures++ < 5) Probe.Log($"  enchant preview failed ({c.Id.Entry}): {e.Message}");
+            return c;
+        }
+    }
 
     private static async Task<string> OfferOutOfCombatPotionAsync(RunHarness h)
     {
@@ -1177,8 +1327,12 @@ public static class RunServe
             };
             if (q != null) msg["q"] = q;           // search values, one per legal choice
             else if (!RunSearch.Active && _roomSave != null && RunSearch.Wants(kind, count))
+            {
                 // run search: what a rollout needs to get back here (RunSearch)
-                msg["ctx"] = new Dictionary<string, object> { ["save"] = _roomSave, ["log"] = _runLog.ToArray() };
+                var ctx = new Dictionary<string, object> { ["save"] = _roomSave, ["log"] = _runLog.ToArray() };
+                if (_roomRewrite is int rwc) ctx["rewrite"] = rwc;
+                msg["ctx"] = ctx;
+            }
             if (RunSearch.Active && RunSearch.Job.Verify) msg["verify"] = true;
             if (Encoder.On)
             {
@@ -1230,6 +1384,12 @@ public static class RunServe
             // per-run search switch (default on): a trainer's evaluation runs measure the bare policy
             FightSearch.RunEnabled = !root.TryGetProperty("search", out var se) || se.GetBoolean();
             RunSearch.Reset(null);
+            _restartSave = null;
+            if (root.TryGetProperty("restart", out var rst) && rst.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                _restartSave = rst.GetProperty("restore").GetString();
+                _restartWorld = rst.TryGetProperty("world", out var rw) ? rw.GetInt32() : 0;
+            }
             if (root.TryGetProperty("rollout", out var ro) && ro.ValueKind == System.Text.Json.JsonValueKind.Object)
             {
                 RunSearch.Reset(new RunSearch.Spec
@@ -1246,6 +1406,7 @@ public static class RunServe
                     Reseed = ro.TryGetProperty("reseed", out var rsd) && rsd.GetBoolean(),
                     RecordPath = ro.TryGetProperty("record_path", out var rp) && rp.GetBoolean(),
                     Floors = ro.TryGetProperty("floors", out var fl) ? fl.GetInt32() : 0,
+                    Rewrite = ro.TryGetProperty("rewrite", out var rwj) ? rwj.GetInt32() : null,
                 });
                 FightSearch.RunEnabled = false;      // no fight search inside a rollout
             }
@@ -1268,6 +1429,12 @@ public static class RunServe
     /// keeps the frame loop spinning (a full core per game, measured: cpu ~ wall while 55-70% of
     /// wall is spent waiting) and resumes only on the next frame.</summary>
     private static readonly bool BlockWait = Probe.HasFlag("probe-block-wait");
+    /// <summary>The next run is a restart (NextRun "restart": {"restore": room-entry save,
+    /// "world": seed}): resumed from that save as a live run.</summary>
+    private static string _restartSave;
+    private static int _restartWorld;
+    /// <summary>The current room's save is a restart's: rollouts re-roll with this world after loading it.</summary>
+    private static int? _roomRewrite;
     private static readonly bool EncOnlyRollouts = Probe.HasFlag("probe-enc-only-rollouts");
     private static int _encFailures;
 

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RollForward>LatestMajor</RollForward>
+    <NoWarn>CS1998;CS8602;CS8604</NoWarn>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- the probe model-input encoder (probe-encode flag), shared source -->
+    <Compile Include="../../probe/src/Encoder.cs" Link="Encoder.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../sts2-sim/src/Sts2Sim.Core/Sts2Sim.Core.csproj" />
+    <ProjectReference Include="../simobs/SimObs.csproj" />
+  </ItemGroup>
+</Project>

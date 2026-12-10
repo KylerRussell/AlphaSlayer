@@ -48,11 +48,18 @@ public static class FightSearch
     public static int BossMinAct => Probe.ArgInt("probe-search-boss-min-act", 1);
     public static bool BossBudget(RunHarness h) =>
         h.ActIndex >= BossMinAct && h.CurrentRoom is CombatRoom cr && cr.RoomType.ToString() == "Boss";
-    public static int KFor(RunHarness h) => BossBudget(h) ? Probe.ArgInt("probe-search-boss-k", K) : K;
-    public static int SamplesFor(RunHarness h) => BossBudget(h) ? Probe.ArgInt("probe-search-boss-samples", Samples) : Samples;
+    /// <summary>--probe-search-boss3-k / -boss3-samples (default: the boss budget): a third tier
+    /// for the final act's bosses (act index >= 2; Queen ~7%, Aeonglass ~18% in M13).</summary>
+    public static bool Boss3Budget(RunHarness h) => BossBudget(h) && h.ActIndex >= 2;
+    public static int KFor(RunHarness h) => !BossBudget(h) ? K
+        : Boss3Budget(h) ? Probe.ArgInt("probe-search-boss3-k", Probe.ArgInt("probe-search-boss-k", K))
+        : Probe.ArgInt("probe-search-boss-k", K);
+    public static int SamplesFor(RunHarness h) => !BossBudget(h) ? Samples
+        : Boss3Budget(h) ? Probe.ArgInt("probe-search-boss3-samples", Probe.ArgInt("probe-search-boss-samples", Samples))
+        : Probe.ArgInt("probe-search-boss-samples", Samples);
     public static double MassFor(RunHarness h) => BossBudget(h) && double.TryParse(Probe.ArgValue("probe-search-boss-mass"),
         System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var m) ? m : Mass;
-    public static long BossSearches;
+    public static long BossSearches, Boss3Searches;
     public static int RollCap => Probe.ArgInt("probe-search-roll-cap", 40);
     /// <summary>--probe-search-yield-every: game waits per real frame while searching (restores,
     /// replays, rollouts); live play keeps --probe-yield-every. The live-state check after each
@@ -113,7 +120,8 @@ public static class FightSearch
             ["ms"] = Math.Round(Ms), ["restore_ms"] = Math.Round(RestoreMs), ["load_ms"] = Math.Round(LoadMs), ["replay_choices"] = ReplayChoices,
             ["roll_ms"] = Math.Round(RollMs), ["eval_ms"] = Math.Round(EvalMs), ["prior_ms"] = Math.Round(PriorMs),
             ["roll_obs_ms"] = Math.Round(RollObsMs), ["roll_ask_ms"] = Math.Round(RollAskMs), ["roll_apply_ms"] = Math.Round(RollApplyMs),
-            ["rolls"] = Rolls, ["forced_rolls"] = ForcedRolls, ["roll_capped"] = RollCapped, ["boss_searches"] = BossSearches,
+            ["rolls"] = Rolls, ["forced_rolls"] = ForcedRolls, ["roll_capped"] = RollCapped, ["boss_searches"] = BossSearches, ["boss3_searches"] = Boss3Searches,
+            ["queue_rejected"] = QueueGuard.Rejected, ["queue_held_decisions"] = QueueGuard.HeldDecisions, ["stale_model_skips"] = StaleModels.Skipped,
         }));
     }
 }

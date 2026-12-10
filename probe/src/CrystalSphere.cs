@@ -75,7 +75,10 @@ public static class CrystalSphere
             var guard = 0;
             while (grid.DivinationCount > 0 && guard++ < 64)
             {
-                var cell = (ChooseCell ?? RandomHiddenCell)(grid) ?? RandomHiddenCell(grid);
+                // --probe-real-rules: the first hidden cell (x, then y), so a replay of the run can follow it;
+                // otherwise a process-wide RNG picked, which no record of the run reproduces
+                var pick = ChooseCell ?? (RealGame.On ? FirstHiddenCell : RandomHiddenCell);
+                var cell = pick(grid) ?? RandomHiddenCell(grid);
                 if (cell == null) break;
                 await grid.CellClicked(cell);
             }
@@ -99,6 +102,8 @@ public static class CrystalSphere
                     list.Add(grid.cells[x, y]);
         return list;
     }
+
+    private static CrystalSphereCell FirstHiddenCell(CrystalSphereMinigame grid) => HiddenCells(grid).FirstOrDefault();
 
     private static CrystalSphereCell RandomHiddenCell(CrystalSphereMinigame grid)
     {

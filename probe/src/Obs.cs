@@ -1,3 +1,4 @@
+using System.Reflection;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -67,7 +68,7 @@ public static class Obs
         var hand = pcs?.Hand.Cards.ToList() ?? new List<CardModel>();
         var enemies = combat.Enemies.ToList();
 
-        return new Dictionary<string, object>
+        var obs = new Dictionary<string, object>
         {
             ["turn"] = pcs?.TurnNumber ?? 0,
             ["phase"] = pcs?.Phase.ToString() ?? "None",
@@ -85,16 +86,18 @@ public static class Obs
                 ["stars"] = pcs?.Stars ?? 0,
                 ["gold"] = player.Gold,
                 ["powers"] = Powers(player.Creature),
-                ["relics"] = player.Relics.Select(r => (object)new Dictionary<string, object>
+                ["relics"] = player.Relics.Select(r => (object)WithDisplay(r, new Dictionary<string, object>
                 {
                     ["relic"] = r.Id.Entry,
                     ["relic_idx"] = Vocab.Get(Vocab.Relics, r.Id.Entry),
                     // Counter state matters: a relic that fires "every 3rd card" is opaque
                     // without it, so the policy cannot time plays around the trigger.
                     ["counter"] = RelicCounter(r),
+                    // Normal / Active (about to trigger, e.g. Pen Nib's next attack) / Disabled (spent)
+                    ["status"] = RelicStatus(r),
                     ["melted"] = r.IsMelted,
                     ["vals"] = VarValues(r.DynamicVars),
-                }).ToArray(),
+                })).ToArray(),
                 ["potions"] = player.Potions.Select(p => Vocab.Get(Vocab.Potions, p.Id.Entry)).ToArray(),
                 // Full belt state: which potions exist, whether they are drinkable right now,
                 // and whether the run policy has released them for this fight.
@@ -143,6 +146,16 @@ public static class Obs
             ["boss"] = Try(() => combat.RunState?.Act?.BossEncounter?.Id.Entry ?? "", ""),
             ["boss_idx"] = Try(() => Vocab.Get(Vocab.Encounters, combat.RunState?.Act?.BossEncounter?.Id.Entry), 0),
         };
+        // --probe-pile-order (the sim fidelity recorder only, never training: the draw order is hidden
+        // information): the piles in their real order, so the replay can find the first card-order difference
+        // (shuffles sort first, and List.Sort leaves equal cards in an order that depends on the input order).
+        if (PileOrder)
+        {
+            obs["draw_order"] = OrderedPile(pcs?.DrawPile.Cards);
+            obs["discard_order"] = OrderedPile(pcs?.DiscardPile.Cards);
+        }
+        return obs;
+
     }
 
     /// <summary>Card numbers are keyed by these slots; every card sends the same keys.</summary>
@@ -352,6 +365,22 @@ public static class Obs
             }).ToArray();
     }
 
+    public static readonly bool PileOrder = Probe.HasFlag("probe-pile-order");
+
+    /// <summary>--probe-pile-order (recorder only): the relic's live display counter, as "counter" now also is; kept so
+    /// older recordings and new ones read the same key.</summary>
+    public static Dictionary<string, object> WithDisplay(RelicModel r, Dictionary<string, object> token)
+    {
+        if (PileOrder) token["display"] = RelicCounter(r);
+        return token;
+    }
+
+    /// <summary>A pile in order as "ID", "ID+n" (upgrades) and "~ENCHANTMENT:amount".</summary>
+    private static string[] OrderedPile(IReadOnlyList<CardModel> cards) =>
+        cards == null ? Array.Empty<string>() : cards.Select(c =>
+            c.Id.Entry + (c.CurrentUpgradeLevel > 0 ? "+" + c.CurrentUpgradeLevel : "")
+            + (c.Enchantment != null ? "~" + c.Enchantment.Id.Entry + ":" + c.Enchantment.Amount : "")).ToArray();
+
     /// <summary>Bag of counts: the draw pile is a multiset the player cannot order.</summary>
     private static Dictionary<string, object> Bag(IReadOnlyList<CardModel> cards)
     {
@@ -411,7 +440,11 @@ public static class Obs
             }
             // Untargeted play, only when no target variant is legal (avoids duplicates for
             // cards that hit all enemies and would otherwise appear once per enemy).
-            if (!targeted && Try(() => card.CanPlay(), false))
+            // --probe-real-rules: a single-target card with no legal target is not playable (offered
+            // untargeted, the game rejects the play and the same decision comes back - a Test Subject
+            // reviving, unhittable, looped the agent on it)
+            if (!targeted && Try(() => card.CanPlay(), false)
+                && !(RealGame.On && card.TargetType == MegaCrit.Sts2.Core.Entities.Cards.TargetType.AnyEnemy))
                 actions.Add(new LegalAction
                 {
                     Kind = "play", HandIndex = h, TargetIndex = -1,
@@ -427,16 +460,24 @@ public static class Obs
         return actions;
     }
 
-    /// <summary>Displayed counter for relics that have one, else -1.</summary>
-    public static int RelicCounter(RelicModel r)
+    /// <summary>The live counter the relic shows (RelicModel.DisplayAmount, e.g. Nunchaku's attacks mod 10) for
+    /// relics that have one, else -1. Read with the relic's activation visual off: for ~1 s after a trigger
+    /// (DoActivateVisuals: IsActivating, Cmd.Wait) DisplayAmount shows the threshold instead of the count, and whether
+    /// a decision falls in that window depends on frame timing, not on the game state.</summary>
+    public static int RelicCounter(RelicModel r) => Try(() => WithoutActivation(r, () => r.ShowCounter ? r.DisplayAmount : -1), -1);
+
+    private static T WithoutActivation<T>(RelicModel r, Func<T> read)
     {
-        if (!Try(() => r.ShowCounter, false)) return -1;
-        return Try(() =>
-        {
-            var v = r.DynamicVars.Values.FirstOrDefault();
-            return v == null ? -1 : (int)v.BaseValue;
-        }, -1);
+        var f = r.GetType().GetField("_isActivating", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (f == null || f.FieldType != typeof(bool) || !(bool)f.GetValue(r)!) return read();
+        // the field, not the IsActivating setter: no UpdateDisplay, no events
+        f.SetValue(r, false);
+        try { return read(); }
+        finally { f.SetValue(r, true); }
     }
+
+    /// <summary>RelicModel.Status: 0 Normal, 1 Active (about to trigger, e.g. Pen Nib's next attack), 2 Disabled (spent).</summary>
+    public static int RelicStatus(RelicModel r) => Try(() => (int)r.Status, 0);
 
     private static T Try<T>(Func<T> f, T fallback)
     {

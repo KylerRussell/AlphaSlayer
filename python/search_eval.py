@@ -32,11 +32,11 @@ from alphaslayer.model import use_stable_attention
 from alphaslayer.runenv import RunPool
 from alphaslayer.unified import features as FT
 from alphaslayer.unified import search as SR
-from alphaslayer.unified.runsearch import RunSearcher
+from alphaslayer.unified.runsearch import RunSearcher, parse_kind_acts
 from alphaslayer.unified.critic import RunCritic
 from alphaslayer.unified.collector import load_net, make_greedy_actions, make_policy
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.environ.get("ALPHASLAYER_HERE") or os.path.dirname(os.path.abspath(__file__))
 CHARS = ["IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT"]   # = train_unified.CHARS
 
 
@@ -79,6 +79,8 @@ def main():
                     help="run search: a final-boss win is worth 1 - m + m x hp fraction left")
     ap.add_argument("--run-final-plays", type=int, default=0,
                     help="run search: boss playouts per round for final-act deck decisions (0 = deck plays)")
+    ap.add_argument("--run-kind-acts", default="",
+                    help="run search: kind:acts,... searches that kind only in those act indices (e.g. event:0/1/2)")
     ap.add_argument("--run-min-act", type=int, default=0, help="run search: only search decisions from this act index on")
     ap.add_argument("--run-alt-leaf", default="",
                     help='run search dump: also value every rollout with these leaf settings, e.g. {"final_margin": 0}')
@@ -129,6 +131,8 @@ def main():
                     help="extra game flag, e.g. --probe-arg=--probe-search-test-retry (tests)")
     ap.add_argument("--search-yield-every", type=int, default=0,
                     help="game waits per real frame while searching (0 = as in live play)")
+    ap.add_argument("--engine", choices=["game", "sim"], default="game",
+                    help="game: the headless game with the probe (the reference); sim: SimServe (--mode turn only)")
     ap.add_argument("--game", default="data/sts2_testgame")
     ap.add_argument("--slots", type=int, default=8)
     ap.add_argument("--envs", type=int, default=24)
@@ -139,6 +143,20 @@ def main():
     ap.add_argument("--only-runs", default="", help="comma-separated run ids to play (repro one seed)")
     ap.add_argument("--job", default="", help="repro training runs: SEED:CHARACTER,... (ids 1..n)")
     ap.add_argument("--sample", action="store_true", help="live runs sample the policy (repro training)")
+    ap.add_argument("--loop", default="1", help="core passes the live and rollout policies play with (a model trained "
+                                                "with --loop-policy N)")
+    ap.add_argument("--run-toward-greedy", action="store_true",
+                    help="run search only moves a pick TO the policy's greedy option (as training); off: overrides")
+    ap.add_argument("--run-plants", default="",
+                    help="planted-improvement benchmark: ';'-separated plants (sim Spec.Plant, e.g. 'max_hp:3;gold:15;"
+                         "upgrade:1;remove_strike:1'); each searched decision plays the greedy option plain and planted")
+    ap.add_argument("--run-plant-worlds", type=int, default=0, help="benchmark: worlds per arm (0 = the leaf's own)")
+    ap.add_argument("--run-leaf-progress", action="store_true",
+                    help="run search leaf = bosses beaten + horizon boss damage share (no model; with --run-acts 3: "
+                         "a walk to the end of the run)")
+    ap.add_argument("--run-frac", type=float, default=1.0, help="run search: fraction of eligible decisions searched")
+    ap.add_argument("--run-value-state", default="",
+                    help="run search: load this refit value state (a trainer's OUT.value.pt) into --run-value-model")
     ap.add_argument("--pick", choices=["argmax", "margin", "prior"], default="argmax",
                     help="argmax: highest leaf value; margin: override the policy only by > --margin; "
                          "prior: argmax log pi + q / --tau")
@@ -147,6 +165,9 @@ def main():
     ap.add_argument("--w-hp", type=float, default=0.1)
     ap.add_argument("--w-act", type=float, default=1 / 3)
     ap.add_argument("--w-fight", type=float, default=1.0)
+    ap.add_argument("--leaf", choices=("head", "projected"), default="head",
+                    help="fight search leaf (search.make_search): projected = hp still to lose taken off (aux "
+                         "fight_hp_loss, trained on the remaining-hp label)")
     ap.add_argument("--name", default=None, help="per-run file name (default from ckpt + rooms)")
     ap.add_argument("--out", default="/tmp/alphaslayer_search_")
     ap.add_argument("--dump", default=None, help="jsonl: one line per searched decision (diagnostics)")
@@ -167,7 +188,7 @@ def main():
     if a.graphs:
         from alphaslayer.unified.graphrun import GraphRunner
         graphs = GraphRunner(net, dev, compile_mode=a.graph_compile or None)
-    greedy = make_policy(net, vocab, dev, True, "1", lambda *x: None, greedy=not a.sample, graphs=graphs)
+    greedy = make_policy(net, vocab, dev, True, a.loop, lambda *x: None, greedy=not a.sample, graphs=graphs)
     picks = collections.Counter()
     dump = open(a.dump, "w") if a.dump else None
 
@@ -186,7 +207,7 @@ def main():
         sc = lp[:len(q)] + np.where(q > -1e8, q, -np.inf) / a.tau
         return int(np.argmax(sc)) if np.isfinite(sc).any() else g
 
-    def policy(kinds, obs, legal, idxs, qs=None, rolls=None):
+    def policy(kinds, obs, legal, idxs, qs=None, rolls=None, q_samples=None):
         racts = None
         if rolls:                            # rollout choices in the same network pass
             acts, racts = greedy(kinds, obs, legal, idxs, rolls=rolls)
@@ -209,18 +230,23 @@ def main():
                 dump.write(json.dumps({"n": len(lg), "greedy": g, "best": best,
                                        "gk": lg[g].get("kind"), "bk": lg[best].get("kind"),
                                        "q": [round(x, 6) if x > -1e8 else None for x in q],
+                                       "qs": q_samples[j] if q_samples is not None else None,
+                                       "act": obs[j].get("act"), "room": obs[j].get("room_type"),
+                                       "turn": obs[j].get("turn"),
                                        "p": [round(float(np.exp(x)), 4) for x in lp],
                                        "kinds": [x.get("kind") for x in lg]}) + "\n")
                 dump.flush()
             acts[j] = best
         return (acts, racts) if rolls else acts
     policy.takes_q = True
+    policy.takes_q_samples = bool(a.dump)
     policy.takes_rolls = greedy.takes_rolls
 
     # answers the probe's search requests with the same network; rollouts play the greedy policy
     search = SR.make_search(net, vocab, dev,
                             lambda obs, legal: greedy(["combat"] * len(obs), obs, legal, [0] * len(obs)),
-                            w_hp=a.w_hp, w_act=a.w_act, w_fight=a.w_fight)
+                            w_hp=a.w_hp, w_act=a.w_act, w_fight=a.w_fight, leaf=a.leaf,
+                            graphs=None if graphs is None else GraphRunner(net, dev, compile_mode=a.graph_compile or None))
 
     if a.no_fuse:
         policy.takes_rolls = False
@@ -228,6 +254,9 @@ def main():
     extra = SR.probe_args(a.rooms, a.mode, a.k, a.mass, a.samples, a.cands, a.search_yield_every,
                           frame_suspend=not a.timer_suspend)
     extra += a.probe_arg
+    if a.engine == "sim":
+        # the game's flags for what the sim always does (all unlocks; block-wait is a game timing fix), as crn_eval
+        extra = [x for x in extra if x not in ("--probe-unlocks=all", "--probe-block-wait")]
     rsr = None
     critic = None
     if a.run_critic:
@@ -241,24 +270,30 @@ def main():
             from alphaslayer.unified.graphrun import GraphRunner
             rgraphs = GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
         rsr = RunSearcher(net, vocab, dev,
-                          make_greedy_actions(rnet, vocab, dev, True, "1", rgraphs),
+                          make_greedy_actions(rnet, vocab, dev, True, a.loop if not a.rollout_ckpt else "1", rgraphs),
                           kinds=a.run_search.split(","), k=a.run_k, worlds=a.worlds,
                           boss_plays=a.boss_plays, deck_plays=a.deck_plays, max_live=a.max_live, w_hp=a.w_hp, w_act=a.w_act,
                           w_dmg=a.w_dmg, z=a.z, verify=a.verify, dump=a.run_dump, drop_last=a.verify_drop_last,
                           acts=[int(x) for x in a.run_acts.split(',')], compare_acts=a.run_compare_acts or None, rounds=a.run_rounds,
                           deck_worlds=a.run_deck_worlds, min_units=a.run_min_units, futility=a.run_futility, death_leaf=a.run_death_leaf, final_margin=a.run_final_margin,
-                          final_plays=a.run_final_plays or None, min_act=a.run_min_act,
+                          final_plays=a.run_final_plays or None, min_act=a.run_min_act, kind_acts=parse_kind_acts(a.run_kind_acts),
                           alt_leaf=json.loads(a.run_alt_leaf) if a.run_alt_leaf else None,
                           walk_deck=not a.run_teleport_deck, reseed=a.run_reseed, compare_reseed=a.run_compare_reseed, path_out=a.run_path_out or None,
                           value_net=load_net(a.run_value_model, dev) if a.run_value_model else None,
-                          floors=a.run_floors, compare_floors=a.run_compare_floors, compare_walk=a.run_compare_walk, critic=critic)
+                          floors=a.run_floors, compare_floors=a.run_compare_floors, compare_walk=a.run_compare_walk, critic=critic,
+                          toward_greedy=a.run_toward_greedy, frac=a.run_frac,
+                          plants=[x for x in a.run_plants.split(";") if x], plant_worlds=a.run_plant_worlds,
+                          leaf_progress=a.run_leaf_progress)
+        if a.run_value_state:
+            rsr.value_net.load_state_dict(torch.load(a.run_value_state, map_location=dev, weights_only=False)["model"])
+            rsr.value_net.eval()
         if a.rs_threads > 0:
             # rollout decisions answered on worker threads, each with its own graphs and stream
             from alphaslayer.unified.graphrun import GraphRunner
             # the interpreter lock passes between the server loop and the rollout threads at most
             # every switch interval (default 5 ms, a rollout pass is ~2 ms): shorten it
             sys.setswitchinterval(float(os.environ.get("ALPHASLAYER_SWITCH_INTERVAL", sys.getswitchinterval())))
-            rsr.policy_workers = [make_greedy_actions(rnet, vocab, dev, True, "1",
+            rsr.policy_workers = [make_greedy_actions(rnet, vocab, dev, True, a.loop if not a.rollout_ckpt else "1",
                                                       GraphRunner(rnet, dev, compile_mode=a.graph_compile or None)
                                                       if a.graphs else None)
                                   for _ in range(a.rs_threads)]
@@ -282,7 +317,9 @@ def main():
         mine = {int(c) for c in a.trainer_cpus.split(",")}
         os.sched_setaffinity(0, mine)
         game_cpus = sorted(set(range(os.cpu_count())) - mine)
-    with RunPool(n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=3, cpus=game_cpus,
+    if a.engine == "sim" and a.rooms and a.mode != "turn":
+        raise SystemExit("--engine=sim searches fights in turn mode only (--mode turn)")
+    with RunPool(engine=a.engine, n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=3, cpus=game_cpus,
                  extra_args=extra, recycle_runs=25, batch_timeout=a.batch_timeout, quiet=not a.loud) as pool:
         for e in range(1, a.eval_iters + 1):
             jobs = [{"run": e * 100000 + r * 1000 + i, "seed": f"{a.seed_prefix}_{e}_{i}{e * 1000 + r}",

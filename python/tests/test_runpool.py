@@ -114,7 +114,7 @@ os.environ["FAKE_SPIRE_PLAN"] = os.path.join(d, "plan.json")
 os.environ["FAKE_SPIRE_STATE"] = os.path.join(d, "state")
 RunPool.ENV_STALL_TIMEOUT = 3.0
 try:
-    with RunPool(n_envs=4, game_dir=d, out_dir=os.path.join(d, "out"),
+    with RunPool(n_envs=4, engine="game", game_dir=d, out_dir=os.path.join(d, "out"),
                  stall_dir=os.path.join(d, "stalls"), recycle_runs=100) as pool:
         print("iteration 1: 12 jobs on 4 slots; slot 0 crashes in its 2nd run, slot 1 stalls")
         jobs = make_jobs(1, 12)
@@ -144,7 +144,7 @@ try:
 
     print("recycling: recycle_runs=2")
     json.dump({}, open(os.path.join(d, "plan.json"), "w"))
-    with RunPool(n_envs=3, game_dir=d, out_dir=os.path.join(d, "out2"),
+    with RunPool(n_envs=3, engine="game", game_dir=d, out_dir=os.path.join(d, "out2"),
                  stall_dir=os.path.join(d, "stalls"), recycle_runs=2) as pool:
         jobs3 = make_jobs(3, 12)
         done3, _ = play(pool, jobs3)

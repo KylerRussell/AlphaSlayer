@@ -259,7 +259,10 @@ public static class RunRooms
 
             var pending = CardSelect.Pending;
             if (pending == null) { if (!work.IsCompleted) await CombatHarness.Suspend(); continue; }
+            // an enclosing or nested driver is already answering it: wait for that answer
+            if (pending.Claimed) { await Task.WhenAny(work, pending.Tcs.Task); await CombatHarness.Suspend(); continue; }
 
+            pending.Claimed = true;
             if (answer != null) await answer(pending);
             else pending.Finish();
             CardSelect.ClearRaised();
@@ -299,6 +302,9 @@ public static class RunRooms
 
             var opts = ev.CurrentOptions;
             if (opts == null || opts.Count == 0) break;
+            // the game ends the run when an option kills the player; headless the event kept offering
+            // options at 0 hp (replay seed SIMREF_2324: Abyssal Baths LINGER)
+            if (RealGame.On && player.Creature.IsDead) break;
 
             var offered = new List<EventOptionInfo>();
             for (var i = 0; i < opts.Count; i++)
@@ -339,6 +345,14 @@ public static class RunRooms
             // An option handler can throw synchronously (an unguarded node touch that is now
             // a plain NullReferenceException rather than a crash). One bad event must not end
             // the run: log it and let the loop move on.
+            // --probe-real-rules: Trial's Double Down opens the abandon-run confirmation, which TestMode never
+            // creates (NAbandonRunConfirmPopup.Create returns null), so the option did nothing and could be picked
+            // forever. The real game's choice is to abandon the run: end it as a death, as the sim does.
+            if (RealGame.On && (opts[pick].TextKey ?? "").EndsWith("TRIAL.pages.REJECT.options.DOUBLE_DOWN"))
+            {
+                await MegaCrit.Sts2.Core.Commands.CreatureCmd.Kill(player.Creature, force: true);
+                break;
+            }
             try { sync.ChooseLocalOption(pick); }
             catch (Exception e) { Probe.Log($"        option {opts[pick].TextKey} threw: {e.GetType().Name}: {e.Message}"); break; }
             if (Probe.HasFlag("probe-log-events")) Probe.Log("        -> chosen, awaiting option tasks");
@@ -425,9 +439,14 @@ public static class RunRooms
         if (inv == null) return list;
         var i = 0;
 
+        // A bought slot stays in the inventory, unstocked: offered (empty id, still "affordable"),
+        // picking it fails and the loop below leaves the shop. --probe-real-rules drops them
+        // (indices still count them: EntryAt walks the same lists).
+        var dropSold = RealGame.On;
         foreach (var e in inv.CardEntries)
         {
             var card = e.CreationResult?.Card;
+            if (dropSold && !e.IsStocked) { i++; continue; }
             list.Add(new ShopOption
             {
                 Index = i++, Kind = "card",
@@ -441,7 +460,8 @@ public static class RunRooms
             });
         }
         foreach (var e in inv.RelicEntries)
-            list.Add(new ShopOption
+            if (dropSold && !e.IsStocked) i++;
+            else list.Add(new ShopOption
             {
                 Index = i++, Kind = "relic",
                 Id = e.Model?.Id.Entry ?? "",
@@ -450,7 +470,8 @@ public static class RunRooms
                 Vals = Obs.VarValues(e.Model?.DynamicVars),
             });
         foreach (var e in inv.PotionEntries)
-            list.Add(new ShopOption
+            if (dropSold && !e.IsStocked) i++;
+            else list.Add(new ShopOption
             {
                 Index = i++, Kind = "potion",
                 Id = e.Model?.Id.Entry ?? "",
@@ -528,6 +549,17 @@ public static class RunRooms
         catch (Exception e) { Probe.Log($"  (non-fatal) shop inventory: {e.Message}"); return bought; }
         if (inv == null) return bought;
 
+        // Lord's Parasol buys the whole shop from AfterRoomEntered as a fire-and-forget task, ending
+        // on a forced card removal; the game blocks shop input until it is done. Headless the shop
+        // was offered while it ran (replay seeds SIMREF_2112, SIMREF_2342), so wait for it here.
+        if (RealGame.On && player.Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.LordsParasol)
+            && inv.CardRemovalEntry is { Used: false } parasolRemoval)
+        {
+            var removed = await DriveWithSelections(AwaitPurchase(parasolRemoval), answerSelection);
+            if (removed) parasolRemoval.SetUsed();
+            else Probe.Log("  (non-fatal) Lord's Parasol: no card removal seen");
+        }
+
         for (var guard = 0; guard < 16; guard++)
         {
             var offered = DescribeShop(inv);
@@ -541,9 +573,37 @@ public static class RunRooms
             var label = offered.FirstOrDefault(o => o.Index == pick)?.Id ?? "?";
 
             var ok = await DriveWithSelections(entry.OnTryPurchaseWrapper(inv), answerSelection);
+            // the game marks a shop's card removal used from its UI (NMerchantCardRemoval.OnCardRemovalUsed);
+            // headless it stayed for sale at the same price (--probe-real-rules restores the rule)
+            if (ok && RealGame.On && entry is MerchantCardRemovalEntry removal) removal.SetUsed();
             if (ok) bought.Add(label);
             else break;   // refused (gold or stock); asking again would spin
         }
         return bought;
+    }
+
+    /// <summary>Completes when someone else's purchase of the entry finishes (true) or fails (false);
+    /// false after 2000 idle frames (no selection open) if it never happens.</summary>
+    private static async Task<bool> AwaitPurchase(MerchantEntry entry)
+    {
+        var done = new TaskCompletionSource<bool>();
+        Action<PurchaseStatus, MerchantEntry> completed = (_, _) => done.TrySetResult(true);
+        Action<PurchaseStatus> failed = _ => done.TrySetResult(false);
+        entry.PurchaseCompleted += completed;
+        entry.PurchaseFailed += failed;
+        try
+        {
+            for (var idle = 0; idle < 2000 && !done.Task.IsCompleted; )
+            {
+                if (CardSelect.Pending == null) idle++;
+                await CombatHarness.Suspend();
+            }
+        }
+        finally
+        {
+            entry.PurchaseCompleted -= completed;
+            entry.PurchaseFailed -= failed;
+        }
+        return done.Task.IsCompleted && done.Task.Result;
     }
 }

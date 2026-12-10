@@ -10,6 +10,8 @@ using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.TestSupport;
+using MegaCrit.Sts2.Core.Timeline;
+using MegaCrit.Sts2.Core.Unlocks;
 
 namespace AlphaSlayer.Probe;
 
@@ -82,9 +84,24 @@ public sealed class RunHarness
 
         Character = ModelDb.AllCharacters.First(c => c.IsPlayable
             && (characterId == null || string.Equals(c.Id.Entry, characterId, StringComparison.OrdinalIgnoreCase)));
-        Acts = ActModel.GetDefaultList().Select(a => a.ToMutable()).ToList();
-
-        var unlocks = SaveManager.Instance.GenerateUnlockStateFromProgress();
+        // The game's own everything-unlocked state (every epoch: Neow, the
+        // full card/relic/potion/event pools, the B acts; every encounter seen) instead of the
+        // active save profile's progress, which in the modded headless game is modded/profile2
+        // (24 of 57 epochs, no Neow) and is synced from / to Steam Cloud. Reproducible anywhere.
+        // A save carries the player's unlock state, so restores keep whichever a run started with.
+        // Default since 2026-10-28 (the real game for an experienced player, and the sim's state);
+        // --probe-unlocks=profile uses the save profile's progress instead.
+        var unlocks = Probe.ArgValue("probe-unlocks") != "profile"
+            ? new UnlockState(EpochModel.AllEpochIds, ModelDb.AllEncounters.Select(e => e.Id), 999999999)
+            : SaveManager.Instance.GenerateUnlockStateFromProgress();
+        // The real game's act roll (StartRunLobby.BeginRunLocally: an "act_selection" Rng on the seed's
+        // hash; act 1 is Overgrowth or Underdocks), default since 2026-10-28. --probe-acts=default gives
+        // ActModel.GetDefaultList() (Overgrowth, Hive, Glory), which every run before 2026-10-27 used.
+        Acts = (Probe.ArgValue("probe-acts") != "default"
+                ? ActModel.GetRandomList(new MegaCrit.Sts2.Core.Random.Rng(
+                      MegaCrit.Sts2.Core.Helpers.StringHelper.GetDeterministicHashCode(seed), "act_selection"),
+                      unlocks, isMultiplayer: false)
+                : ActModel.GetDefaultList()).Select(a => a.ToMutable()).ToList();
         Player = Player.CreateForNewRun(Character, unlocks, 1uL);
         RunState = RunState.CreateForNewRun(
             new List<Player> { Player }, Acts, Array.Empty<ModifierModel>(),
@@ -99,7 +116,20 @@ public sealed class RunHarness
         // so this is the whole of act entry that matters headless.
         await RunManager.Instance.SetActInternal(0);
         FightRestore.EnableCapture();
+        // With the Neow epoch unlocked, act 1 starts at an Ancient map point that the game's
+        // EnterAct enters before the first travel (RunManager.EnterAct); SetActInternal alone
+        // skips it (without the epoch the game turns that point into a Monster). Enter it here:
+        // the run then starts inside the starting ancient's event room, with its room save.
+        StartedInRoom = false;
+        if (RunState.ExtraFields.StartedWithNeow && RunState.Map?.StartingMapPoint != null)
+        {
+            await RunManager.Instance.EnterMapCoord(RunState.Map.StartingMapPoint.coord);
+            StartedInRoom = true;
+        }
     }
+
+    /// <summary>The last StartRunAsync left the run inside its first room (the starting ancient).</summary>
+    public bool StartedInRoom;
 
     /// <summary>
     /// Replaces the live run with the run as it was at the latest room entry, re-entering that
@@ -118,7 +148,9 @@ public sealed class RunHarness
     {
         if (!Probe.HasFlag("probe-no-drain"))
         {
-            var cap = Probe.ArgInt("probe-drain-cap", 120);
+            // 120 was hit ~1 in 16k restores in M14 (105 cap hits, 106 stale resumes = its crashes): an old
+            // combat mid enemy-turn keeps making waits; it quiesces at the next player input
+            var cap = Probe.ArgInt("probe-drain-cap", 600);
             await Probe.DrainGameWaitsAsync(cap);
             // The drained code can go on to raise a NEW selection (the turn continues: Entropy's
             // pick at turn start). Abandon that too while its combat is alive; left pending, the
@@ -337,14 +369,15 @@ public sealed class RunHarness
                 return (object)d;
             }).ToArray(),
             ["deck_upgrades"] = deck.Count(c => c.CurrentUpgradeLevel > 0),
-            ["relics"] = Player.Relics.Select(r => (object)new Dictionary<string, object>
+            ["relics"] = Player.Relics.Select(r => (object)Obs.WithDisplay(r, new Dictionary<string, object>
             {
                 ["relic"] = r.Id.Entry,
                 ["relic_idx"] = Vocab.Get(Vocab.Relics, r.Id.Entry),
                 ["counter"] = Obs.RelicCounter(r),
+                ["status"] = Obs.RelicStatus(r),
                 ["melted"] = r.IsMelted,
                 ["vals"] = Obs.VarValues(r.DynamicVars),
-            }).ToArray(),
+            })).ToArray(),
             ["potions"] = Player.Potions.Select(p => (object)new Dictionary<string, object>
             {
                 ["potion"] = p.Id.Entry,

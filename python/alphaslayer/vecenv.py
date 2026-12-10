@@ -20,12 +20,17 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import selectors
 import socket
 import subprocess
 import time
 
 from .env import DEFAULT_GAME, EpisodeResult
+
+
+# ALPHASLAYER_MSG_SAMPLE=path: write ~0.2% of the raw lines read (message parse profiling)
+_SAMPLE = open(os.environ["ALPHASLAYER_MSG_SAMPLE"], "ab") if os.environ.get("ALPHASLAYER_MSG_SAMPLE") else None
 
 
 class _Conn:
@@ -60,6 +65,8 @@ class _Conn:
         while b"\n" in self.buf:
             line, self.buf = self.buf.split(b"\n", 1)
             if line.strip():
+                if _SAMPLE is not None and random.random() < 0.002:
+                    _SAMPLE.write(line + b"\n")          # profiling aid: raw wire lines
                 yield json.loads(line)
 
     def send_action(self, a: int):

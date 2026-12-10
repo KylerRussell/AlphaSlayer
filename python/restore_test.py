@@ -58,7 +58,7 @@ def main():
                 out.append(rng.randrange(len(lg)))
         return out
 
-    with RunPool(n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=1,
+    with RunPool(engine="game", n_envs=a.slots, game_dir=os.path.abspath(a.game), out_dir=a.out, act_cap=1,
                  extra_args=extra, recycle_runs=1000) as pool:
         pool.run(jobs, policy, on_fight=lambda i, fr: fights.append(fr), deadline_s=1800)
         res = list(pool.results)

@@ -89,6 +89,48 @@ def advantages(it, est, v_override=None):
     return out
 
 
+def advantages_dphi(it, est):
+    """Raw advantages from the DUMPED potentials (the trainer's own: run critic P(win), times the fight head's
+    P(win this fight) in fights) and values, as train_unified computes them (gamma 1, bootstrap off), with
+    lam / lam_step / shaping changed. Checked 2026-11-03: the defaults reproduce the dumped adv to 1e-7."""
+    is_c = it["kind"] == COMBAT
+    pf = np.where(is_c, np.nan_to_num(it["p_fight"], nan=1.0), 1.0)
+    phi = it["phi"].astype(np.float64)
+    if est.get("fight_phi") == "run":            # no within-fight potential: fights see the run potential only
+        phi = np.where(is_c, phi / np.maximum(pf, 1e-6), phi)
+    if est.get("no_shaping"):
+        phi = np.zeros_like(phi)
+    lam, ls = est.get("lam", 0.8), est.get("lam_step", 0.5)
+    out = np.zeros(len(phi), np.float64)
+    for r in range(len(it["run_won"])):
+        idx = np.flatnonzero(it["run"] == r)
+        if len(idx) == 0:
+            continue
+        if est.get("act_mc"):
+            # run decisions: credit = did the run clear THIS act (Monte Carlo, unshaped), a far denser outcome
+            # than the run win; centring (kind, group baseline) supplies the baseline
+            out[idx] = it["act_clear"][idx]
+            continue
+        st = [SimpleNamespace(floor=int(it["floor"][i]), phi=float(phi[i]), v=0.0) for i in idx]
+        P.compute_targets(st, bool(it["run_won"][r]), 1.0, lam, bootstrap=False, lam_step=ls)
+        out[idx] = [x.adv for x in st]
+    if est.get("act_mc"):                        # combat keeps the trainer's credit
+        out = np.where(is_c, advantages_dphi(it, {}), out)
+    if est.get("fight_local"):
+        out = np.where(is_c, it["fight_won"] - pf, out)
+    return out
+
+
+def trainer_mask(it):
+    """Rows whose policy gradient the trainer zeroes: searched rows (distilled instead) and, under --no-boss-pg,
+    boss-fight rows outside the grouped boss-entry restarts."""
+    is_c = it["kind"] == COMBAT
+    run = it["run"]
+    rid = it["run_id"][np.maximum(run, 0)]
+    in_br = (run >= 0) & (rid % 1000 >= 700) & (it["run_group"][np.maximum(run, 0)] >= 1_000_000)
+    return it["searched"].astype(bool) | (is_c & it["boss_fight"].astype(bool) & ~in_br)
+
+
 def targets_lam_step(steps, won, lam, lam_step):
     """compute_targets (V = 0, gamma = 1, shaped) but with a per-DECISION trace decay
     ``lam_step`` between decisions on the same floor: within a fight, credit becomes TD on the
@@ -124,6 +166,21 @@ def normalise(adv, kind, center="kind"):
     return P.normalise_advantages(steps, center=center)
 
 
+# Current trainer (2026-11-03 learning-signal screen): every estimator on the dumped potentials, the trainer's
+# group baseline and its masks (searched rows, non-restart boss rows), so only the credit differs.
+DESTIMATORS = {
+    "trainer": {"dphi": True, "grp": True},
+    "trainer_nogrp": {"dphi": True},
+    "mc_win": {"dphi": True, "no_shaping": True, "lam": 1.0, "lam_step": 1.0, "grp": True},
+    "lam.5": {"dphi": True, "lam": 0.5, "grp": True},
+    "lam.95": {"dphi": True, "lam": 0.95, "grp": True},
+    "ls0": {"dphi": True, "lam_step": 0.0, "grp": True},
+    "ls.8": {"dphi": True, "lam_step": 0.8, "grp": True},
+    "fightphi_off": {"dphi": True, "fight_phi": "run", "grp": True},
+    "fight_local": {"dphi": True, "fight_local": True, "grp": True},
+    "act_mc": {"dphi": True, "act_mc": True, "grp": True},
+}
+
 ESTIMATORS = {
     "trainer(l=.8)": {},
     "mc_win": {"no_shaping": True, "lam": 1.0},
@@ -142,10 +199,15 @@ ESTIMATORS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dumps", default="data/rollouts_long2")
+    ap.add_argument("--dumps", nargs="+", default=["data/rollouts_long2"], help="dump dirs and/or it*.npz files")
+    ap.add_argument("--current", action="store_true",
+                    help="the current trainer's estimators (DESTIMATORS: dumped potentials, group baseline, masks)")
+    ap.add_argument("--save-adv", default=None,
+                    help="write each estimator's raw advantages (before group baseline and normalisation) to "
+                         "DIR/<estimator>/<dump name>, for offline_update.py --adv-dir")
     ap.add_argument("--ckpt", default="unified_m4_long2.pt")
     ap.add_argument("--iters", type=int, default=0, help="use the first N dumps (0 = all)")
-    ap.add_argument("--est", default=",".join(ESTIMATORS))
+    ap.add_argument("--est", default=None, help="comma list (default: every estimator of the chosen family)")
     ap.add_argument("--critic", default=None, help=".npz of cross-fitted V per iteration (see offline_critic)")
     ap.add_argument("--learned-phi", default=None,
                     help=".npz of online run-critic P(win) per iteration (keys v<i>); only "
@@ -164,7 +226,13 @@ def main():
     net.load_state_dict(ck["model"])
     net.eval()                                  # dropout is 0; eval for determinism
     params = [p for p in net.parameters() if p.requires_grad]
-    paths = sorted(glob.glob(os.path.join(a.dumps, "it*.npz")))
+    paths = []
+    for d in a.dumps:
+        paths += sorted(glob.glob(os.path.join(d, "it*.npz"))) if os.path.isdir(d) else [d]
+    if a.est is None:
+        a.est = ",".join(DESTIMATORS if a.current else ESTIMATORS)
+    if a.current:
+        ESTIMATORS.update(DESTIMATORS)
     if a.iters:
         paths = paths[:a.iters]
     if a.learned_phi:
@@ -197,6 +265,7 @@ def main():
     hsh = torch.randint(0, K, (nparam,), generator=gen).to(dev)
     sgn = (torch.randint(0, 2, (nparam,), generator=gen) * 2 - 1).to(dev, torch.float32)
     t0 = time.time()
+    n_runs_seen = 0
     for pi, path in enumerate(paths):
         with np.load(path) as z:
             it = {k: z[k] for k in z.files}
@@ -205,15 +274,24 @@ def main():
             it = {k: (v[keep] if (len(v) == len(keep) and not k.startswith("run_")) else v)
                   for k, v in it.items()}
         packed = DS.Packed({k[2:]: v for k, v in it.items() if k.startswith("x_")})
+        n_runs_seen += len(it["run_won"])
         kind = it["kind"]
         is_c = kind == COMBAT
         A = {}
         for n, e in ests.items():
             vo = critic.get(f"v{orig_index[pi]}") if (critic is not None and (e.get("critic") or e.get("learned_phi"))) else None
-            raw = it["adv"].astype(np.float64) if e.get("dumped") else advantages(it, e, vo)
+            raw = (it["adv"].astype(np.float64) if e.get("dumped") else
+                   advantages_dphi(it, e) if e.get("dphi") else advantages(it, e, vo))
+            if a.save_adv:
+                os.makedirs(os.path.join(a.save_adv, n), exist_ok=True)
+                np.save(os.path.join(a.save_adv, n, os.path.basename(os.path.dirname(path)) + "_"
+                                     + os.path.basename(path).replace(".npz", ".npy")), raw.astype(np.float32))
             if e.get("grp"):
                 raw = apply_group_baseline(it, raw)
-            A[n] = torch.as_tensor(normalise(raw, kind), device=dev)
+            an = normalise(raw, kind)
+            if e.get("dphi"):
+                an = np.where(trainer_mask(it), 0.0, an)
+            A[n] = torch.as_tensor(an, device=dev)
         w = torch.as_tensor(np.where(is_c, 0.5 / max(1, is_c.sum()), 0.5 / max(1, (~is_c).sum())),
                             dtype=torch.float32, device=dev)
         n_tok = packed.a["n_tokens"]
@@ -243,7 +321,7 @@ def main():
         print(f"  iter {pi + 1}/{len(paths)}: {len(kind)} steps ({is_c.sum()} combat), "
               f"{time.time() - t0:.0f}s", flush=True)
 
-    n_runs = 96
+    n_runs = n_runs_seen / max(1, len(paths))     # runs per dump (live + restarts)
     rep = {}
     N = len(paths)
     off = ~np.eye(N, dtype=bool)
